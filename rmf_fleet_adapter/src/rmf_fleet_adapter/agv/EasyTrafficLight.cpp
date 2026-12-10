@@ -89,6 +89,13 @@ EasyTrafficLight::Implementation::Shared::lock()
 }
 
 //==============================================================================
+void EasyTrafficLight::Implementation::Shared::flush_pause()
+{
+  if (pending_pause.exchange(false) && hooks.pause_callback)
+    hooks.pause_callback();
+}
+
+//==============================================================================
 EasyTrafficLight::Implementation::Shared::Shared(Hooks hooks)
 : state{},
   hooks{std::move(hooks)},
@@ -406,8 +413,12 @@ void EasyTrafficLight::Implementation::Shared::make_plan(
         return;
       }
 
-      self->state.find_path_service = nullptr;
-      self->receive_plan(request_path_version, plan_id, *result);
+      {
+        const auto l = self->lock();
+        self->state.find_path_service = nullptr;
+        self->receive_plan(request_path_version, plan_id, *result);
+      }
+      self->flush_pause();
     });
 }
 
@@ -473,8 +484,10 @@ EasyTrafficLight::Implementation::Shared::receive_plan(
   if (!state.proposal->immediate_stop_dependencies.ready())
   {
     // If there are dependencies calling for an immediate stop, then we should
-    // immediately trigger the pause callback.
-    hooks.pause_callback();
+    // immediately trigger the pause callback. It runs once the lock is
+    // released (flush_pause): the callback goes into the integrator's code,
+    // which may be waiting for this lock from its own thread.
+    pending_pause = true;
   }
 
   state.itinerary->set(plan_id, plan.get_itinerary());
@@ -866,7 +879,10 @@ void EasyTrafficLight::Implementation::Shared::receive_new_range(
     [w = weak_from_this(), new_range](const auto&)
     {
       if (const auto self = w.lock())
+      {
+        const auto l = self->lock();
         self->state.range = new_range;
+      }
     });
 }
 
@@ -936,6 +952,7 @@ void EasyTrafficLight::Implementation::Shared::respond(
   const rmf_traffic::schedule::Negotiator::TableViewerPtr& viewer,
   const rmf_traffic::schedule::Negotiator::ResponderPtr& responder)
 {
+  const auto l = lock();
   if (state.last_reached >= state.checkpoints.size())
   {
     // We have reached the end of the path, so there is no need to negotiate.
@@ -970,7 +987,15 @@ void EasyTrafficLight::Implementation::Shared::respond(
     -> std::optional<rmf_traffic::schedule::ItineraryVersion>
     {
       if (const auto self = w.lock())
-        return self->receive_plan(request_path_version, plan_id, plan);
+      {
+        std::optional<rmf_traffic::schedule::ItineraryVersion> version;
+        {
+          const auto l = self->lock();
+          version = self->receive_plan(request_path_version, plan_id, plan);
+        }
+        self->flush_pause();
+        return version;
+      }
 
       return std::nullopt;
     };
@@ -1000,6 +1025,7 @@ void EasyTrafficLight::Implementation::Shared::respond(
       if (const auto self = w.lock())
       {
         result.respond();
+        const auto l = self->lock();
         self->negotiate_services.erase(result.service);
       }
       else
@@ -1156,7 +1182,10 @@ EasyTrafficLightPtr EasyTrafficLight::Implementation::make(
     [w = handle->_pimpl->shared->weak_from_this()]()
     {
       if (const auto self = w.lock())
+      {
+        const auto l = self->lock();
         self->publish_fleet_state();
+      }
     });
 
   handle->_pimpl->shared->state.itinerary =
@@ -1187,7 +1216,13 @@ void EasyTrafficLight::follow_new_path(const std::vector<Waypoint>& new_path)
     [w = _pimpl->shared->weak_from_this(), new_path](const auto&)
     {
       if (const auto self = w.lock())
-        self->follow_new_path(new_path);
+      {
+        {
+          const auto l = self->lock();
+          self->follow_new_path(new_path);
+        }
+        self->flush_pause();
+      }
     });
 }
 
@@ -1255,6 +1290,7 @@ EasyTrafficLight& EasyTrafficLight::replan()
     {
       if (const auto self = w.lock())
       {
+        const auto l = self->lock();
         if (self->state.last_known_location.has_value())
         {
           self->make_plan(
@@ -1284,7 +1320,10 @@ EasyTrafficLight& EasyTrafficLight::fleet_state_publish_period(
       *value, [w = _pimpl->shared->weak_from_this()]()
       {
         if (const auto self = w.lock())
+        {
+          const auto l = self->lock();
           self->publish_fleet_state();
+        }
       });
   }
   else

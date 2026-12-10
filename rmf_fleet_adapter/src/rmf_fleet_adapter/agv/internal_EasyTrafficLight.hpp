@@ -18,6 +18,9 @@
 #ifndef SRC__RMF_FLEET_ADAPTER__AGV__INTERNAL_EASYTRAFFICLIGHT_HPP
 #define SRC__RMF_FLEET_ADAPTER__AGV__INTERNAL_EASYTRAFFICLIGHT_HPP
 
+#include <atomic>
+#include <mutex>
+
 #include <rmf_fleet_msgs/msg/fleet_state.hpp>
 #include <rmf_fleet_msgs/msg/robot_state.hpp>
 #include <rmf_fleet_msgs/msg/robot_mode.hpp>
@@ -160,6 +163,11 @@ public:
 
     std::recursive_mutex mutex;
     std::unique_lock<std::recursive_mutex> lock();
+
+    // Set under the lock when a new plan calls for an immediate stop; the pause
+    // callback is then run by flush_pause() after the lock is released.
+    std::atomic_bool pending_pause = false;
+    void flush_pause();
 
     Shared(Hooks hooks);
 
