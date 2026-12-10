@@ -348,9 +348,16 @@ void EasyTrafficLight::Implementation::Shared::follow_new_path(
 
   state.blockade->set(state.checkpoints);
 
+  // Traffic light robots take turns through the blockade, so their plans must
+  // not also wait on other participants' itineraries. Those schedule
+  // dependencies point at itineraries that go stale as soon as robots stop at
+  // blockade gates, and they can wait on each other in a circle (e.g. robots
+  // entering neighbouring bays), which only clears when the one minute
+  // deprecation limit in DependencyTracker expires. Negotiate::path inherits
+  // this setting through the planner's default options.
   state.planner = std::make_shared<rmf_traffic::agv::Planner>(
     rmf_traffic::agv::Plan::Configuration(graph, hooks.traits),
-    rmf_traffic::agv::Plan::Options(nullptr));
+    rmf_traffic::agv::Plan::Options(nullptr).dependency_window(std::nullopt));
 
   const auto now = rmf_traffic_ros2::convert(hooks.node->now());
   rmf_traffic::agv::Plan::Start start{now, 0, new_path.front().position()[2]};
