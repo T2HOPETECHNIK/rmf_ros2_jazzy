@@ -687,7 +687,18 @@ bool EasyTrafficLight::Implementation::Shared::consider_proposal(
   std::optional<Eigen::Vector3d> location)
 {
   if (!state.proposal.has_value())
+  {
+    if (!state.current_plan.has_value() && state.planner &&
+      state.last_known_location.has_value())
+    {
+      // A plan request is dropped when it is made while negotiations are in
+      // progress (e.g. follow_new_path during a negotiation), and nothing else
+      // asks again, so the robot would wait forever. Ask again from here: this
+      // does nothing while a path search or negotiation is still pending.
+      make_plan(path_version, state.last_known_location.value());
+    }
     return state.current_plan.has_value();
+  }
 
   if (state.proposal->id != state.itinerary->current_plan_id())
   {
