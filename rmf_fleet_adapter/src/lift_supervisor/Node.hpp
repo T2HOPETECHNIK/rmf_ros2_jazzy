@@ -25,6 +25,7 @@
 
 #include <rclcpp/node.hpp>
 
+#include <deque>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -65,7 +66,18 @@ private:
   EmergencyNoticePub::SharedPtr _emergency_notice_pub;
 
   std::unordered_map<std::string, LiftRequest::UniquePtr> _active_sessions;
-  std::unordered_map<std::string, LiftRequest::UniquePtr> _pending_sessions;
+  // Sessions waiting for each lift, served first-come-first-served. A session
+  // appears at most once per lift; repeated requests update it in place.
+  std::unordered_map<std::string, std::deque<LiftRequest::UniquePtr>>
+  _pending_sessions;
+
+  // Requests received per lift from non-owning sessions since the owner last
+  // sent a request. Used to release a session that appears abandoned.
+  std::unordered_map<std::string, int> _foreign_request_counts;
+
+  void _enqueue_pending(LiftRequest::UniquePtr msg);
+  bool _remove_pending(const std::string& lift_name,
+    const std::string& session_id);
 };
 
 } // namespace lift_supervisor
