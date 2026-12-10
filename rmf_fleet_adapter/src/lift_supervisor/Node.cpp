@@ -22,7 +22,11 @@
 
 namespace rmf_fleet_adapter {
 namespace lift_supervisor {
-int publish_count = 0;
+namespace {
+// Number of requests from waiting sessions after which the current owner of a
+// lift is assumed to have abandoned its session and is released.
+constexpr int ForeignRequestReleaseThreshold = 10;
+} // anonymous namespace
 
 //==============================================================================
 void Node::_publish_end_session(LiftRequest::UniquePtr& request)
@@ -45,24 +49,81 @@ void Node::_publish_end_session(LiftRequest::UniquePtr& request)
 }
 
 //==============================================================================
+void Node::_enqueue_pending(LiftRequest::UniquePtr msg)
+{
+  auto& queue = _pending_sessions[msg->lift_name];
+  msg->request_time = this->now();
+  for (auto& queued : queue)
+  {
+    if (queued && queued->session_id == msg->session_id)
+    {
+      // Keep the session's place in the queue, but use its latest request.
+      queued = std::move(msg);
+      return;
+    }
+  }
+
+  RCLCPP_INFO(
+    this->get_logger(),
+    "[%s] Queued lift request for [%s] to [%s] at position [%zu]",
+    msg->session_id.c_str(), msg->lift_name.c_str(),
+    msg->destination_floor.c_str(), queue.size() + 1);
+  queue.push_back(std::move(msg));
+}
+
+//==============================================================================
+bool Node::_remove_pending(
+  const std::string& lift_name,
+  const std::string& session_id)
+{
+  const auto queue_it = _pending_sessions.find(lift_name);
+  if (queue_it == _pending_sessions.end())
+    return false;
+
+  auto& queue = queue_it->second;
+  for (auto it = queue.begin(); it != queue.end(); ++it)
+  {
+    if (*it && (*it)->session_id == session_id)
+    {
+      queue.erase(it);
+      return true;
+    }
+  }
+
+  return false;
+}
+
+//==============================================================================
 void Node::_publish_pending_session(
   const std::string& lift_name,
   LiftRequest::UniquePtr& request)
 {
-  auto pending_it = _pending_sessions.find(lift_name);
-  if (pending_it == _pending_sessions.end() || !pending_it->second)
+  const auto queue_it = _pending_sessions.find(lift_name);
+  if (queue_it == _pending_sessions.end())
     return;
 
-  pending_it->second->request_time = this->now();
-  _lift_request_pub->publish(*pending_it->second);
-  request = std::move(pending_it->second);
-  _pending_sessions.erase(pending_it);
+  auto& queue = queue_it->second;
+  while (!queue.empty() && !queue.front())
+    queue.pop_front();
+
+  if (queue.empty())
+    return;
+
+  request = std::move(queue.front());
+  queue.pop_front();
+  _foreign_request_counts[lift_name] = 0;
+
+  request->request_time = this->now();
+  _lift_request_pub->publish(*request);
 
   RCLCPP_INFO(
     this->get_logger(),
-    "[%s] Published pending lift request to [%s] from lift supervisor",
+    "[%s] Published pending lift request to [%s] from lift supervisor "
+    "([%zu] still waiting for [%s])",
     request->session_id.c_str(),
-    request->destination_floor.c_str());
+    request->destination_floor.c_str(),
+    queue.size(),
+    lift_name.c_str());
 }
 
 //==============================================================================
@@ -106,8 +167,15 @@ void Node::_adapter_lift_request_update(LiftRequest::UniquePtr msg)
     "[%s] Received adapter lift request to [%s] with request type [%d]",
     msg->session_id.c_str(), msg->destination_floor.c_str(), msg->request_type
   );
+  const std::string lift_name = msg->lift_name;
   auto& curr_request = _active_sessions.insert(
-    std::make_pair(msg->lift_name, nullptr)).first->second;
+    std::make_pair(lift_name, nullptr)).first->second;
+  auto& foreign_count = _foreign_request_counts[lift_name];
+
+  // Preserve first-come-first-served order if the lift is free but sessions
+  // are still waiting for it.
+  if (!curr_request)
+    _publish_pending_session(lift_name, curr_request);
 
   if (curr_request)
   {
@@ -124,60 +192,59 @@ void Node::_adapter_lift_request_update(LiftRequest::UniquePtr msg)
         return;
       }
 
-      publish_count = 0;
+      foreign_count = 0;
       msg->request_time = this->now();
       _lift_request_pub->publish(*msg);
-      if (msg->request_type != LiftRequest::REQUEST_END_SESSION)
-      {
-        curr_request = std::move(msg);
-      }
-      else
+      if (msg->request_type == LiftRequest::REQUEST_END_SESSION)
       {
         RCLCPP_INFO(
           this->get_logger(),
           "[%s] Published end lift session from lift supervisor",
-          msg->session_id.c_str()
-        );  
-        curr_request = std::move(msg);
+          msg->session_id.c_str());
+      }
+      curr_request = std::move(msg);
+    }
+    else if (msg->request_type == LiftRequest::REQUEST_END_SESSION)
+    {
+      // A session that does not own the lift is giving up its place in the
+      // queue. This must not affect the current owner.
+      if (_remove_pending(lift_name, msg->session_id))
+      {
+        RCLCPP_INFO(
+          this->get_logger(),
+          "[%s] Removed waiting lift request for [%s]",
+          msg->session_id.c_str(), lift_name.c_str());
       }
     }
     else
     {
-      if (msg->request_type != LiftRequest::REQUEST_END_SESSION)
-      {
-        auto& pending_request = _pending_sessions.insert(
-          std::make_pair(msg->lift_name, nullptr)).first->second;
-        msg->request_time = this->now();
-        pending_request = std::move(msg);
-      }
+      _enqueue_pending(std::move(msg));
 
-      publish_count++; 
-      if (publish_count > 10)
-      { 
+      ++foreign_count;
+      if (foreign_count > ForeignRequestReleaseThreshold)
+      {
+        foreign_count = 0;
         _publish_end_session(curr_request);
-        publish_count = 0;
         RCLCPP_INFO(
           this->get_logger(),
-          "[%s] Published end lift session from lift supervisor as new session more than 10 requests received",
-          curr_request->session_id.c_str()
-        );
-      }
-      else
-      {
-        RCLCPP_INFO(
-        this->get_logger(),
-        "publish_count is less than 10, get new request"
-      );
+          "[%s] Published end lift session from lift supervisor because "
+          "more than [%d] requests from waiting sessions were received for "
+          "[%s]",
+          curr_request->session_id.c_str(),
+          ForeignRequestReleaseThreshold,
+          lift_name.c_str());
       }
     }
   }
   else
   {
     RCLCPP_INFO(
-    this->get_logger(),
-    "[%s] Published adapter lift request to [%s] with request type [%d]",
-    msg->session_id.c_str(), msg->destination_floor.c_str(), msg->request_type
-    );
+      this->get_logger(),
+      "[%s] Published adapter lift request to [%s] with request type [%d]",
+      msg->session_id.c_str(), msg->destination_floor.c_str(),
+      msg->request_type);
+    foreign_count = 0;
+    msg->request_time = this->now();
     _lift_request_pub->publish(*msg);
     if (msg->request_type != LiftRequest::REQUEST_END_SESSION)
     {
