@@ -242,9 +242,14 @@ bool in_cabin_at(
 // Number of waypoints a participant still has to pass before reaching the
 // conflict. A route that has not started yet counts from its first waypoint.
 // Zero when it is already at or past the conflict waypoint.
+//
+// The conflict is located by its time, not by DetectConflict's iterators:
+// when DetectConflict finds a conflict on copies of the trajectories it slices
+// internally, its iterators point into those copies, which no longer exist
+// once it returns.
 std::size_t waypoints_until(
   const rmf_traffic::Trajectory& trajectory,
-  const rmf_traffic::Trajectory::const_iterator& conflict_it,
+  const rmf_traffic::Time conflict_time,
   const rmf_traffic::Time now)
 {
   const auto current = trajectory.lower_bound(now);
@@ -252,7 +257,9 @@ std::size_t waypoints_until(
     return 0;
 
   const std::size_t current_index = current->index();
-  const std::size_t conflict_index = conflict_it->index();
+  const auto conflict_it = trajectory.lower_bound(conflict_time);
+  const std::size_t conflict_index = conflict_it == trajectory.end() ?
+    trajectory.size() : conflict_it->index();
   return conflict_index > current_index ? conflict_index - current_index : 0;
 }
 
@@ -386,15 +393,15 @@ ConflictKind classify_route_pair(
 
     if (time_until_conflict > *filter.horizon)
     {
-      // DetectConflict was given route_b first, so a_it belongs to route_b.
+      // Count each participant's waypoints up to the conflict time.
       // A waypoint added by cropping is not part of the real route, so leave
       // it out of the count.
       const auto uncount = [](std::size_t n, bool extra)
         { return extra && n > 0 ? n - 1 : n; };
       const auto free_b = uncount(waypoints_until(
-        *traj_b, found_conflict->a_it, filter.now), extra_b);
+        *traj_b, found_conflict->time, filter.now), extra_b);
       const auto free_a = uncount(waypoints_until(
-        *traj_a, found_conflict->b_it, filter.now), extra_a);
+        *traj_a, found_conflict->time, filter.now), extra_a);
 
       if (free_a > filter.min_free_waypoints
         && free_b > filter.min_free_waypoints)
