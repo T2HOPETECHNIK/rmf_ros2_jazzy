@@ -1,0 +1,53 @@
+# Start the sim image build whenever `jazzy` moves, so changes to this fork
+# reach the simulation image without anyone acting.
+#
+# This file only asks GitHub to start the build workflow, which lives in
+# another (private) repo together with the build, the runner and every
+# registry credential. This repo is public, so neither the target nor the
+# token appears here or in the logs: both are repository secrets, which
+# GitHub masks in every log line.
+#   SIM_BUILD_WORKFLOW  <owner>/<repo>/actions/workflows/<file>.yml
+#   SIM_DISPATCH_TOKEN  a token allowed to start workflows in that repo
+#
+# Lives on `jazzy` only.
+
+name: Start sim image build
+
+on:
+  push:
+    branches: [jazzy]
+
+# The run uses its own token (the secret below), not GITHUB_TOKEN.
+permissions: {}
+
+jobs:
+  dispatch:
+    # Forks and copies of this repo must not start our builds.
+    if: github.repository == 'T2HOPETECHNIK/rmf_ros2_jazzy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Start the sim image build
+        env:
+          GH_TOKEN: ${{ secrets.SIM_DISPATCH_TOKEN }}
+          BUILD_WORKFLOW: ${{ secrets.SIM_BUILD_WORKFLOW }}
+        shell: bash
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::No SIM_DISPATCH_TOKEN secret in this repo"
+            exit 1
+          fi
+          if [ -z "$BUILD_WORKFLOW" ]; then
+            echo "::error::No SIM_BUILD_WORKFLOW secret in this repo"
+            exit 1
+          fi
+          # `trigger` only labels the run; rmf_ros2 must stay one of the build
+          # workflow's `trigger` choices.
+          # --silent drops the response body, leaving only gh's own line,
+          # e.g. "gh: Bad credentials (HTTP 401)".
+          if ! out=$(gh api --silent --method POST "repos/$BUILD_WORKFLOW/dispatches" \
+                       -f ref=simulation -f 'inputs[trigger]=rmf_ros2' 2>&1); then
+            echo "::error::GitHub refused to start the sim image build: $out"
+            exit 1
+          fi
+          echo "Started the sim image build."
