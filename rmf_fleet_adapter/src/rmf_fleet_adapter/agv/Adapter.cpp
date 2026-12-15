@@ -64,6 +64,8 @@ public:
   std::shared_ptr<rmf_traffic_ros2::schedule::Negotiation> negotiation;
   std::shared_ptr<ParticipantFactory> schedule_writer;
   std::shared_ptr<rmf_traffic_ros2::blockade::Writer> blockade_writer;
+  // Held while the mirror is updated; see EasyTrafficLight's Hooks.
+  std::shared_ptr<std::mutex> mirror_mutex;
   rmf_traffic_ros2::schedule::MirrorManager mirror_manager;
 
   std::vector<std::shared_ptr<FleetUpdateHandle>> fleets = {};
@@ -93,12 +95,14 @@ public:
     std::shared_ptr<Node> node_,
     std::shared_ptr<rmf_traffic_ros2::schedule::Negotiation> negotiation_,
     std::shared_ptr<ParticipantFactory> writer_,
+    std::shared_ptr<std::mutex> mirror_mutex_,
     rmf_traffic_ros2::schedule::MirrorManager mirror_manager_)
   : worker{std::move(worker_)},
     node{std::move(node_)},
     negotiation{std::move(negotiation_)},
     schedule_writer{std::move(writer_)},
     blockade_writer{rmf_traffic_ros2::blockade::Writer::make(*node)},
+    mirror_mutex{std::move(mirror_mutex_)},
     mirror_manager{std::move(mirror_manager_)}
   {
     // Do nothing
@@ -129,8 +133,10 @@ public:
         get_parameter_or_default_time(*node, "discovery_timeout", 60.0);
     }
 
+    auto mirror_mutex = std::make_shared<std::mutex>();
     auto mirror_future = rmf_traffic_ros2::schedule::make_mirror(
-      node, rmf_traffic::schedule::query_all());
+      node, rmf_traffic::schedule::query_all(),
+      rmf_traffic_ros2::schedule::MirrorManager::Options(mirror_mutex.get()));
 
     auto writer = rmf_traffic_ros2::schedule::Writer::make(node);
 
@@ -179,6 +185,7 @@ public:
           std::move(node),
           std::move(negotiation),
           std::make_shared<ParticipantFactoryRos2>(std::move(writer)),
+          std::move(mirror_mutex),
           std::move(mirror_manager));
       }
     }
@@ -487,6 +494,7 @@ void Adapter::add_easy_traffic_light(
     blocker_callback = std::move(blocker_callback),
     blockade_writer = _pimpl->blockade_writer,
     schedule = _pimpl->mirror_manager.view(),
+    schedule_mutex = _pimpl->mirror_mutex,
     worker = _pimpl->worker,
     handle_cb = std::move(handle_callback),
     negotiation = _pimpl->negotiation,
@@ -515,7 +523,8 @@ void Adapter::add_easy_traffic_light(
         std::move(traits),
         std::move(participant),
         blockade_writer,
-        negotiation.get());
+        negotiation.get(),
+        schedule_mutex);
 
       worker.schedule(
         [handle_callback = std::move(handle_callback),
