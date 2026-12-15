@@ -20,6 +20,9 @@
 
 #include <atomic>
 #include <mutex>
+#include <unordered_set>
+
+#include <rmf_traffic_msgs/msg/blockade_heartbeat.hpp>
 
 #include <rmf_fleet_msgs/msg/fleet_state.hpp>
 #include <rmf_fleet_msgs/msg/robot_state.hpp>
@@ -45,6 +48,25 @@
 
 namespace rmf_fleet_adapter {
 namespace agv {
+
+//==============================================================================
+/// The schedule participants that are currently blockade participants
+/// (traffic light robots of any fleet), as listed by the blockade moderator's
+/// heartbeat. Robots of full control fleets never appear here.
+class BlockadeMembers
+{
+public:
+
+  static std::shared_ptr<BlockadeMembers> make(rclcpp::Node& node);
+
+  bool contains(rmf_traffic::schedule::ParticipantId id) const;
+
+private:
+  using HeartbeatMsg = rmf_traffic_msgs::msg::BlockadeHeartbeat;
+  mutable std::mutex _mutex;
+  std::unordered_set<rmf_traffic::schedule::ParticipantId> _ids;
+  rclcpp::Subscription<HeartbeatMsg>::SharedPtr _sub;
+};
 
 //==============================================================================
 class EasyTrafficLight::Implementation
@@ -80,6 +102,12 @@ public:
     bool ready() const;
 
     bool deprecated(const rmf_traffic::Time current_time) const;
+
+    // DEBUG(wait log): the dependencies not yet reached, as
+    // "participant/plan/route/cp" entries.
+    std::vector<rmf_traffic::Dependency> unmet() const;
+    std::optional<rmf_traffic::Time> expected_time() const
+    { return _expected_time; }
 
   private:
     std::vector<DependencyPtr> _subscriptions;
@@ -149,6 +177,9 @@ public:
     // traffic light API is called from the robot's own threads, so it must be
     // held while reading the mirror too.
     std::shared_ptr<std::mutex> schedule_mutex;
+    // Schedule dependencies on these participants are dropped from plans:
+    // the blockade already takes turns with them (see receive_plan).
+    std::shared_ptr<const BlockadeMembers> blockade_members;
   };
 
   struct Shared : public std::enable_shared_from_this<Shared>
@@ -209,6 +240,16 @@ public:
 
     bool check_if_ready(std::size_t to_move_past_checkpoint);
 
+    // DEBUG(wait log): why waiting_at() said Wait, logged when the reason
+    // changes and every 30 s while it stays the same.
+    std::string wait_reason;
+    std::chrono::steady_clock::time_point wait_since;
+    std::chrono::steady_clock::time_point wait_logged;
+    void log_wait(std::size_t checkpoint, const char* step);
+    void log_resume(std::size_t checkpoint);
+    std::string describe_deps(
+      const std::vector<rmf_traffic::Dependency>& deps) const;
+
     MovingInstruction moving_from(
       std::size_t checkpoint,
       Eigen::Vector3d location);
@@ -261,7 +302,8 @@ public:
     rmf_traffic::schedule::Participant itinerary_,
     std::shared_ptr<rmf_traffic_ros2::blockade::Writer> blockade_writer_,
     rmf_traffic_ros2::schedule::Negotiation* negotiation_,
-    std::shared_ptr<std::mutex> schedule_mutex_);
+    std::shared_ptr<std::mutex> schedule_mutex_,
+    std::shared_ptr<const BlockadeMembers> blockade_members_);
 };
 
 } // namespace agv
