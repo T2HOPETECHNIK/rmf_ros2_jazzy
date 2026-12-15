@@ -27,8 +27,10 @@ namespace agv {
 //==============================================================================
 void EasyTrafficLight::Implementation::DependencyTracker::add(
   const rmf_traffic::Dependency& dep,
-  const std::shared_ptr<const rmf_traffic::schedule::Mirror>& mirror)
+  const std::shared_ptr<const rmf_traffic::schedule::Mirror>& mirror,
+  std::mutex& mirror_mutex)
 {
+  std::lock_guard<std::mutex> lock(mirror_mutex);
   _subscriptions.push_back(
     std::make_shared<Dependency>(
       mirror->watch_dependency(dep, []() {}, []() {})));
@@ -383,9 +385,17 @@ void EasyTrafficLight::Implementation::Shared::make_plan(
   rmf_traffic::agv::Plan::Goal goal(
     state.planner->get_configuration().graph().num_waypoints()-1);
 
+  // Lock the mirror while copying it: it is updated on the ROS executor thread
+  // while this is usually called from the robot's own thread.
+  std::shared_ptr<const rmf_traffic::schedule::Snapshot> snapshot;
+  {
+    std::lock_guard<std::mutex> lock(*hooks.schedule_mutex);
+    snapshot = hooks.schedule->snapshot();
+  }
+
   state.find_path_service = std::make_shared<services::FindPath>(
     state.planner, rmf_traffic::agv::Plan::StartSet{std::move(start)},
-    std::move(goal), hooks.schedule->snapshot(), state.itinerary->id(),
+    std::move(goal), std::move(snapshot), state.itinerary->id(),
     hooks.profile, std::nullopt);
 
   state.find_path_subscription =
@@ -459,7 +469,7 @@ EasyTrafficLight::Implementation::Shared::receive_plan(
 
       for (const auto& dep : wp.dependencies())
       {
-        dep_tracker.add(dep, hooks.schedule);
+        dep_tracker.add(dep, hooks.schedule, *hooks.schedule_mutex);
       }
 
       for (const auto& [c, progress, t] : wp.progress_checkpoints())
@@ -474,7 +484,8 @@ EasyTrafficLight::Implementation::Shared::receive_plan(
     else
     {
       for (const auto& dep : wp.dependencies())
-        new_plan.immediate_stop_dependencies.add(dep, hooks.schedule);
+        new_plan.immediate_stop_dependencies.add(
+          dep, hooks.schedule, *hooks.schedule_mutex);
       new_plan.immediate_stop_dependencies.set_time(wp.time());
     }
   }
@@ -1167,7 +1178,8 @@ EasyTrafficLightPtr EasyTrafficLight::Implementation::make(
   rmf_traffic::agv::VehicleTraits traits_,
   rmf_traffic::schedule::Participant itinerary_,
   std::shared_ptr<rmf_traffic_ros2::blockade::Writer> blockade_writer_,
-  rmf_traffic_ros2::schedule::Negotiation* negotiation_)
+  rmf_traffic_ros2::schedule::Negotiation* negotiation_,
+  std::shared_ptr<std::mutex> schedule_mutex_)
 {
   std::shared_ptr<EasyTrafficLight> handle(new EasyTrafficLight);
   handle->_pimpl = rmf_utils::make_unique_impl<Implementation>();
@@ -1184,7 +1196,8 @@ EasyTrafficLightPtr EasyTrafficLight::Implementation::make(
       std::make_shared<rmf_traffic::Profile>(
         itinerary_.description().profile()),
       node_->fleet_state(),
-      nullptr
+      nullptr,
+      std::move(schedule_mutex_)
     });
 
   handle->_pimpl->shared->hooks.fleet_update_timer =
