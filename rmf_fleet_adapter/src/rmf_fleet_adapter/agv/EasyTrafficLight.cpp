@@ -15,6 +15,7 @@
  *
 */
 
+#include <rmf_traffic_ros2/StandardNames.hpp>
 #include <rmf_traffic_ros2/Time.hpp>
 
 #include "internal_EasyTrafficLight.hpp"
@@ -23,6 +24,39 @@
 
 namespace rmf_fleet_adapter {
 namespace agv {
+
+//==============================================================================
+std::shared_ptr<BlockadeMembers> BlockadeMembers::make(rclcpp::Node& node)
+{
+  auto members = std::make_shared<BlockadeMembers>();
+  members->_sub = node.create_subscription<HeartbeatMsg>(
+    rmf_traffic_ros2::BlockadeHeartbeatTopicName,
+    rclcpp::SystemDefaultsQoS().keep_last(10).reliable(),
+    [w = std::weak_ptr<BlockadeMembers>(members)](
+      const HeartbeatMsg::UniquePtr msg)
+    {
+      const auto self = w.lock();
+      if (!self)
+        return;
+
+      std::unordered_set<rmf_traffic::schedule::ParticipantId> ids;
+      for (const auto& status : msg->statuses)
+        ids.insert(status.participant);
+
+      std::lock_guard<std::mutex> lock(self->_mutex);
+      self->_ids = std::move(ids);
+    });
+
+  return members;
+}
+
+//==============================================================================
+bool BlockadeMembers::contains(
+  const rmf_traffic::schedule::ParticipantId id) const
+{
+  std::lock_guard<std::mutex> lock(_mutex);
+  return _ids.count(id) > 0;
+}
 
 //==============================================================================
 void EasyTrafficLight::Implementation::DependencyTracker::add(
@@ -54,6 +88,19 @@ bool EasyTrafficLight::Implementation::DependencyTracker::ready() const
   }
 
   return true;
+}
+
+//==============================================================================
+std::vector<rmf_traffic::Dependency>
+EasyTrafficLight::Implementation::DependencyTracker::unmet() const
+{
+  std::vector<rmf_traffic::Dependency> out;
+  for (const auto& dep : _subscriptions)
+  {
+    if (!dep->reached())
+      out.push_back(dep->dependency());
+  }
+  return out;
 }
 
 //==============================================================================
@@ -350,16 +397,12 @@ void EasyTrafficLight::Implementation::Shared::follow_new_path(
 
   state.blockade->set(state.checkpoints);
 
-  // Traffic light robots take turns through the blockade, so their plans must
-  // not also wait on other participants' itineraries. Those schedule
-  // dependencies point at itineraries that go stale as soon as robots stop at
-  // blockade gates, and they can wait on each other in a circle (e.g. robots
-  // entering neighbouring bays), which only clears when the one minute
-  // deprecation limit in DependencyTracker expires. Negotiate::path inherits
-  // this setting through the planner's default options.
+  // Plans keep their schedule dependencies, so this robot still yields to
+  // robots outside the blockade (full control fleets). Dependencies on other
+  // blockade participants are dropped in receive_plan.
   state.planner = std::make_shared<rmf_traffic::agv::Planner>(
     rmf_traffic::agv::Plan::Configuration(graph, hooks.traits),
-    rmf_traffic::agv::Plan::Options(nullptr).dependency_window(std::nullopt));
+    rmf_traffic::agv::Plan::Options(nullptr));
 
   const auto now = rmf_traffic_ros2::convert(hooks.node->now());
   rmf_traffic::agv::Plan::Start start{now, 0, new_path.front().position()[2]};
@@ -466,6 +509,19 @@ EasyTrafficLight::Implementation::Shared::receive_plan(
   if (rmf_utils::modular(plan_id).less_than(state.itinerary->current_plan_id()))
     return std::nullopt;
 
+  // Traffic light robots take turns through the blockade, so a dependency on
+  // another blockade participant is not needed, and it is harmful: it points at
+  // an itinerary that goes stale as soon as that robot stops at a blockade
+  // gate, and two such robots can wait on each other in a circle (e.g. robots
+  // entering neighbouring bays) until the one minute deprecation limit in
+  // DependencyTracker expires. Robots outside the blockade (full control
+  // fleets) are only kept apart by these dependencies, so those are kept.
+  const auto keep = [&](const rmf_traffic::Dependency& dep)
+    {
+      return !hooks.blockade_members
+        || !hooks.blockade_members->contains(dep.on_participant);
+    };
+
   Plan new_plan{plan_id, plan, {}, {}, {}};
   for (const auto& wp : plan.get_waypoints())
   {
@@ -476,7 +532,8 @@ EasyTrafficLight::Implementation::Shared::receive_plan(
 
       for (const auto& dep : wp.dependencies())
       {
-        dep_tracker.add(dep, hooks.schedule, *hooks.schedule_mutex);
+        if (keep(dep))
+          dep_tracker.add(dep, hooks.schedule, *hooks.schedule_mutex);
       }
 
       for (const auto& [c, progress, t] : wp.progress_checkpoints())
@@ -491,8 +548,11 @@ EasyTrafficLight::Implementation::Shared::receive_plan(
     else
     {
       for (const auto& dep : wp.dependencies())
-        new_plan.immediate_stop_dependencies.add(
-          dep, hooks.schedule, *hooks.schedule_mutex);
+      {
+        if (keep(dep))
+          new_plan.immediate_stop_dependencies.add(
+            dep, hooks.schedule, *hooks.schedule_mutex);
+      }
       new_plan.immediate_stop_dependencies.set_time(wp.time());
     }
   }
@@ -835,6 +895,108 @@ auto EasyTrafficLight::Implementation::Shared::moving_from(
 }
 
 //==============================================================================
+std::string EasyTrafficLight::Implementation::Shared::describe_deps(
+  const std::vector<rmf_traffic::Dependency>& deps) const
+{
+  std::string out;
+  std::lock_guard<std::mutex> lock(*hooks.schedule_mutex);
+  for (const auto& d : deps)
+  {
+    std::string name = "?";
+    if (const auto p = hooks.schedule->get_participant(d.on_participant))
+      name = p->name();
+    out += " [" + name + " (participant " + std::to_string(d.on_participant)
+      + ") plan " + std::to_string(d.on_plan) + " route "
+      + std::to_string(d.on_route) + " cp "
+      + std::to_string(d.on_checkpoint) + "]";
+  }
+  return out;
+}
+
+//==============================================================================
+void EasyTrafficLight::Implementation::Shared::log_wait(
+  std::size_t checkpoint, const char* step)
+{
+  std::string reason = step;
+  std::string timing;
+  if (state.proposal.has_value())
+    reason += "; proposal pending";
+  if (!negotiate_services.empty())
+    reason += "; " + std::to_string(negotiate_services.size())
+      + " negotiation(s) open";
+  if (state.current_plan.has_value())
+  {
+    const auto& plan = *state.current_plan;
+    reason += "; plan " + std::to_string(plan.id) + ", blockade range ["
+      + std::to_string(state.range.begin) + ", "
+      + std::to_string(state.range.end) + ")";
+    const auto stop = plan.immediate_stop_dependencies.unmet();
+    if (!stop.empty())
+      reason += "; immediate-stop deps:" + describe_deps(stop);
+    const auto it = plan.dependencies.find(checkpoint);
+    if (it != plan.dependencies.end())
+    {
+      const auto deps = it->second.unmet();
+      if (!deps.empty())
+        reason += "; cp " + std::to_string(checkpoint) + " waits for:"
+          + describe_deps(deps);
+      else
+        reason += "; cp " + std::to_string(checkpoint)
+          + " deps met, waiting for blockade";
+      if (const auto t = it->second.expected_time())
+      {
+        const double late = rmf_traffic::time::to_seconds(
+          hooks.node->rmf_now() - *t);
+        timing = " (cp expected time was " + std::to_string(late) + " s ago)";
+      }
+    }
+    else
+    {
+      reason += "; no deps at cp " + std::to_string(checkpoint);
+    }
+  }
+  else
+  {
+    reason += "; no current plan";
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  const bool changed = reason != wait_reason;
+  if (wait_reason.empty())
+    wait_since = now;
+  if (changed || now - wait_logged > std::chrono::seconds(30))
+  {
+    const double waited = std::chrono::duration<double>(
+      now - wait_since).count();
+    RCLCPP_INFO(
+      hooks.node->get_logger(),
+      "[WAITLOG] [%s] wait at cp %lu for %.0f s: %s%s",
+      state.itinerary->description().name().c_str(), checkpoint, waited,
+      reason.c_str(), timing.c_str());
+    wait_logged = now;
+  }
+  wait_reason = std::move(reason);
+}
+
+//==============================================================================
+void EasyTrafficLight::Implementation::Shared::log_resume(
+  std::size_t checkpoint)
+{
+  if (wait_reason.empty())
+    return;
+  const double waited = std::chrono::duration<double>(
+    std::chrono::steady_clock::now() - wait_since).count();
+  if (waited > 10.0)
+  {
+    RCLCPP_INFO(
+      hooks.node->get_logger(),
+      "[WAITLOG] [%s] resumed from cp %lu after %.0f s",
+      state.itinerary->description().name().c_str(), checkpoint, waited);
+  }
+  wait_reason.clear();
+}
+
+//==============================================================================
 auto EasyTrafficLight::Implementation::Shared::waiting_at(
   std::size_t checkpoint) -> WaitingInstruction
 {
@@ -844,16 +1006,26 @@ auto EasyTrafficLight::Implementation::Shared::waiting_at(
     return WaitingInstruction::WaitingError;
 
   if (!consider_proposal(checkpoint, std::nullopt))
+  {
+    log_wait(checkpoint, "consider_proposal");
     return WaitingInstruction::Wait;
+  }
 
   update_delay(checkpoint, std::nullopt);
 
   if (!finish_immediate_stop())
+  {
+    log_wait(checkpoint, "finish_immediate_stop");
     return WaitingInstruction::Wait;
+  }
 
   if (!check_if_ready(checkpoint))
+  {
+    log_wait(checkpoint, "check_if_ready");
     return WaitingInstruction::Wait;
+  }
 
+  log_resume(checkpoint);
   return WaitingInstruction::Resume;
 }
 
@@ -1186,7 +1358,8 @@ EasyTrafficLightPtr EasyTrafficLight::Implementation::make(
   rmf_traffic::schedule::Participant itinerary_,
   std::shared_ptr<rmf_traffic_ros2::blockade::Writer> blockade_writer_,
   rmf_traffic_ros2::schedule::Negotiation* negotiation_,
-  std::shared_ptr<std::mutex> schedule_mutex_)
+  std::shared_ptr<std::mutex> schedule_mutex_,
+  std::shared_ptr<const BlockadeMembers> blockade_members_)
 {
   std::shared_ptr<EasyTrafficLight> handle(new EasyTrafficLight);
   handle->_pimpl = rmf_utils::make_unique_impl<Implementation>();
@@ -1204,7 +1377,8 @@ EasyTrafficLightPtr EasyTrafficLight::Implementation::make(
         itinerary_.description().profile()),
       node_->fleet_state(),
       nullptr,
-      std::move(schedule_mutex_)
+      std::move(schedule_mutex_),
+      std::move(blockade_members_)
     });
 
   handle->_pimpl->shared->hooks.fleet_update_timer =

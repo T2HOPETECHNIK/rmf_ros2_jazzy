@@ -53,7 +53,6 @@ void Negotiate::operator()(const Subscriber& s)
       auto job = std::make_shared<jobs::Planning>(
         _planner, _starts, goal,
         rmf_traffic::agv::Plan::Options(validator)
-        .dependency_window(_planner->get_default_options().dependency_window())
         .interrupter(interrupter), _responder);
 
       _evaluator.initialize(job->progress());

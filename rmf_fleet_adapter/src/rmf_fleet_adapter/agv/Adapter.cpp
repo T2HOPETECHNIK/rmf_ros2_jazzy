@@ -64,6 +64,8 @@ public:
   std::shared_ptr<rmf_traffic_ros2::schedule::Negotiation> negotiation;
   std::shared_ptr<ParticipantFactory> schedule_writer;
   std::shared_ptr<rmf_traffic_ros2::blockade::Writer> blockade_writer;
+  // Traffic light robots drop schedule dependencies on these participants.
+  std::shared_ptr<BlockadeMembers> blockade_members;
   // Held while the mirror is updated; see EasyTrafficLight's Hooks.
   std::shared_ptr<std::mutex> mirror_mutex;
   rmf_traffic_ros2::schedule::MirrorManager mirror_manager;
@@ -102,6 +104,7 @@ public:
     negotiation{std::move(negotiation_)},
     schedule_writer{std::move(writer_)},
     blockade_writer{rmf_traffic_ros2::blockade::Writer::make(*node)},
+    blockade_members{BlockadeMembers::make(*node)},
     mirror_mutex{std::move(mirror_mutex_)},
     mirror_manager{std::move(mirror_manager_)}
   {
@@ -495,6 +498,7 @@ void Adapter::add_easy_traffic_light(
     blockade_writer = _pimpl->blockade_writer,
     schedule = _pimpl->mirror_manager.view(),
     schedule_mutex = _pimpl->mirror_mutex,
+    blockade_members = _pimpl->blockade_members,
     worker = _pimpl->worker,
     handle_cb = std::move(handle_callback),
     negotiation = _pimpl->negotiation,
@@ -524,7 +528,8 @@ void Adapter::add_easy_traffic_light(
         std::move(participant),
         blockade_writer,
         negotiation.get(),
-        schedule_mutex);
+        schedule_mutex,
+        blockade_members);
 
       worker.schedule(
         [handle_callback = std::move(handle_callback),
