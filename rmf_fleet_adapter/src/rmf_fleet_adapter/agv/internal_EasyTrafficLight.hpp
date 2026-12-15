@@ -72,7 +72,8 @@ public:
 
     void add(
       const rmf_traffic::Dependency& dep,
-      const std::shared_ptr<const rmf_traffic::schedule::Mirror>& mirror);
+      const std::shared_ptr<const rmf_traffic::schedule::Mirror>& mirror,
+      std::mutex& mirror_mutex);
 
     void set_time(rmf_traffic::Time expected_time);
 
@@ -144,6 +145,10 @@ public:
     std::shared_ptr<const rmf_traffic::Profile> profile;
     rclcpp::Publisher<FleetState>::SharedPtr fleet_state_pub;
     rclcpp::TimerBase::SharedPtr fleet_update_timer;
+    // Held by the MirrorManager while it updates the schedule mirror. The
+    // traffic light API is called from the robot's own threads, so it must be
+    // held while reading the mirror too.
+    std::shared_ptr<std::mutex> schedule_mutex;
   };
 
   struct Shared : public std::enable_shared_from_this<Shared>
@@ -255,7 +260,8 @@ public:
     rmf_traffic::agv::VehicleTraits traits_,
     rmf_traffic::schedule::Participant itinerary_,
     std::shared_ptr<rmf_traffic_ros2::blockade::Writer> blockade_writer_,
-    rmf_traffic_ros2::schedule::Negotiation* negotiation_);
+    rmf_traffic_ros2::schedule::Negotiation* negotiation_,
+    std::shared_ptr<std::mutex> schedule_mutex_);
 };
 
 } // namespace agv
