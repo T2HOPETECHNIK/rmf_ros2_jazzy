@@ -203,24 +203,35 @@ void Node::_adapter_lift_request_update(LiftRequest::UniquePtr msg)
         return;
       }
 
-      // Fleet adapters repeat their request every second for as long as they
-      // want the lift. Clients that send each request only once (e.g. a robot
-      // vendor's own server) never do, so they must never be taken for having
-      // abandoned their session. A copy that arrives within a moment of the
-      // original (some gateways publish a request twice) is not a repeat, and
-      // neither is the same request sent again much later.
+      // Fleet adapters repeat their request for as long as they want the
+      // lift. Clients that send each request only once (e.g. a robot vendor's
+      // own server) never do, so they must never be taken for having abandoned
+      // their session. A copy that arrives within a moment of the original
+      // (some gateways publish a request twice) is not a repeat, and neither
+      // is the same request sent again much later.
+      //
+      // Requests closer together than MinRepeatInterval do not move the time
+      // the interval is measured from. Fleet adapters republish on every lift
+      // state of every lift, which can be many times a second; if each of
+      // those restarted the interval, it would never reach the minimum and
+      // such an adapter would never be recognised as repeating.
       const auto now = std::chrono::steady_clock::now();
       const auto last_it = _owner_last_request.find(lift_name);
-      if (last_it != _owner_last_request.end() &&
-        now - last_it->second >= MinRepeatInterval &&
-        now - last_it->second <= MaxRepeatInterval &&
-        curr_request->request_type == msg->request_type &&
-        curr_request->destination_floor == msg->destination_floor &&
-        curr_request->door_state == msg->door_state)
+      if (last_it == _owner_last_request.end())
       {
-        _owner_repeats[lift_name] = true;
+        _owner_last_request[lift_name] = now;
       }
-      _owner_last_request[lift_name] = now;
+      else if (now - last_it->second >= MinRepeatInterval)
+      {
+        if (now - last_it->second <= MaxRepeatInterval &&
+          curr_request->request_type == msg->request_type &&
+          curr_request->destination_floor == msg->destination_floor &&
+          curr_request->door_state == msg->door_state)
+        {
+          _owner_repeats[lift_name] = true;
+        }
+        last_it->second = now;
+      }
 
       foreign_count = 0;
       msg->request_time = this->now();
