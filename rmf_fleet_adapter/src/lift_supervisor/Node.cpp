@@ -26,6 +26,15 @@ namespace {
 // Number of requests from waiting sessions after which the current owner of a
 // lift is assumed to have abandoned its session and is released.
 constexpr int ForeignRequestReleaseThreshold = 10;
+
+// Requests from the owner closer together than this are copies of one request
+// rather than a client that keeps repeating it.
+constexpr auto MinRepeatInterval = std::chrono::milliseconds(500);
+
+// Fleet adapters repeat their request about every second. Requests further
+// apart than this are separate requests from a client that sends each one only
+// once (e.g. a vendor server asking again when its robot reaches the lift).
+constexpr auto MaxRepeatInterval = std::chrono::seconds(3);
 } // anonymous namespace
 
 //==============================================================================
@@ -112,6 +121,8 @@ void Node::_publish_pending_session(
   request = std::move(queue.front());
   queue.pop_front();
   _foreign_request_counts[lift_name] = 0;
+  _owner_repeats[lift_name] = false;
+  _owner_last_request[lift_name] = std::chrono::steady_clock::now();
 
   request->request_time = this->now();
   _lift_request_pub->publish(*request);
@@ -192,6 +203,36 @@ void Node::_adapter_lift_request_update(LiftRequest::UniquePtr msg)
         return;
       }
 
+      // Fleet adapters repeat their request for as long as they want the
+      // lift. Clients that send each request only once (e.g. a robot vendor's
+      // own server) never do, so they must never be taken for having abandoned
+      // their session. A copy that arrives within a moment of the original
+      // (some gateways publish a request twice) is not a repeat, and neither
+      // is the same request sent again much later.
+      //
+      // Requests closer together than MinRepeatInterval do not move the time
+      // the interval is measured from. Fleet adapters republish on every lift
+      // state of every lift, which can be many times a second; if each of
+      // those restarted the interval, it would never reach the minimum and
+      // such an adapter would never be recognised as repeating.
+      const auto now = std::chrono::steady_clock::now();
+      const auto last_it = _owner_last_request.find(lift_name);
+      if (last_it == _owner_last_request.end())
+      {
+        _owner_last_request[lift_name] = now;
+      }
+      else if (now - last_it->second >= MinRepeatInterval)
+      {
+        if (now - last_it->second <= MaxRepeatInterval &&
+          curr_request->request_type == msg->request_type &&
+          curr_request->destination_floor == msg->destination_floor &&
+          curr_request->door_state == msg->door_state)
+        {
+          _owner_repeats[lift_name] = true;
+        }
+        last_it->second = now;
+      }
+
       foreign_count = 0;
       msg->request_time = this->now();
       _lift_request_pub->publish(*msg);
@@ -220,8 +261,14 @@ void Node::_adapter_lift_request_update(LiftRequest::UniquePtr msg)
     {
       _enqueue_pending(std::move(msg));
 
-      ++foreign_count;
-      if (foreign_count > ForeignRequestReleaseThreshold)
+      // Only an owner that repeats its request can be judged by silence. An
+      // owner that sends each request once keeps the lift until it ends its
+      // session, otherwise it could lose the lift while riding it.
+      if (!_owner_repeats[lift_name])
+      {
+        foreign_count = 0;
+      }
+      else if (++foreign_count > ForeignRequestReleaseThreshold)
       {
         foreign_count = 0;
         _publish_end_session(curr_request);
@@ -244,6 +291,8 @@ void Node::_adapter_lift_request_update(LiftRequest::UniquePtr msg)
       msg->session_id.c_str(), msg->destination_floor.c_str(),
       msg->request_type);
     foreign_count = 0;
+    _owner_repeats[lift_name] = false;
+    _owner_last_request[lift_name] = std::chrono::steady_clock::now();
     msg->request_time = this->now();
     _lift_request_pub->publish(*msg);
     if (msg->request_type != LiftRequest::REQUEST_END_SESSION)

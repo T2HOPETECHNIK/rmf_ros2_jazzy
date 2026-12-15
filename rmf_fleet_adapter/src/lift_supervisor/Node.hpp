@@ -25,6 +25,7 @@
 
 #include <rclcpp/node.hpp>
 
+#include <chrono>
 #include <deque>
 #include <memory>
 #include <unordered_map>
@@ -74,6 +75,12 @@ private:
   // Requests received per lift from non-owning sessions since the owner last
   // sent a request. Used to release a session that appears abandoned.
   std::unordered_map<std::string, int> _foreign_request_counts;
+
+  // Whether the current owner of each lift has repeated a request. Only such
+  // owners are released when they fall silent while others are waiting.
+  std::unordered_map<std::string, bool> _owner_repeats;
+  std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+  _owner_last_request;
 
   void _enqueue_pending(LiftRequest::UniquePtr msg);
   bool _remove_pending(const std::string& lift_name,
