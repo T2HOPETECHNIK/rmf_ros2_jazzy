@@ -514,12 +514,22 @@ EasyTrafficLight::Implementation::Shared::receive_plan(
   // an itinerary that goes stale as soon as that robot stops at a blockade
   // gate, and two such robots can wait on each other in a circle (e.g. robots
   // entering neighbouring bays) until the one minute deprecation limit in
-  // DependencyTracker expires. Robots outside the blockade (full control
-  // fleets) are only kept apart by these dependencies, so those are kept.
+  // DependencyTracker expires. Robots that do not obey blockade permissions
+  // are only kept apart by these dependencies, so those are kept: robots
+  // outside the blockade (full control fleets), and unresponsive blockade
+  // participants (read_only_blockade robots, which report their paths to the
+  // blockade but are not controlled by it). A traffic light robot registers
+  // as responsive.
   const auto keep = [&](const rmf_traffic::Dependency& dep)
     {
-      return !hooks.blockade_members
-        || !hooks.blockade_members->contains(dep.on_participant);
+      if (!hooks.blockade_members
+        || !hooks.blockade_members->contains(dep.on_participant))
+        return true;
+
+      std::lock_guard<std::mutex> lock(*hooks.schedule_mutex);
+      const auto other = hooks.schedule->get_participant(dep.on_participant);
+      return !other || other->responsiveness()
+        != rmf_traffic::schedule::ParticipantDescription::Rx::Responsive;
     };
 
   Plan new_plan{plan_id, plan, {}, {}, {}};
