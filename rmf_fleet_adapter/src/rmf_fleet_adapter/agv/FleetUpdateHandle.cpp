@@ -420,6 +420,20 @@ public:
           make_error_str(9, "Not feasible", std::move(error_str)));
       }
 
+      else if (*error ==
+        rmf_task::TaskPlanner::TaskPlannerError::unreachable)
+      {
+        std::string error_str =
+          "[TaskPlanner] Failed to compute assignments for task_id [" + id
+          + "] because no robot in this fleet has a route to one or more of "
+          "its places (check the places are on this fleet's navigation graph "
+          "and connected, including lifts and doors).";
+
+        RCLCPP_ERROR(node->get_logger(), "%s", error_str.c_str());
+        errors.push_back(
+          make_error_str(9, "Not feasible", std::move(error_str)));
+      }
+
       else
       {
         std::string error_str =
