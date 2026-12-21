@@ -631,7 +631,17 @@ void EasyTrafficLight::Implementation::Shared::update_delay(
           rmf_traffic::agv::interpolate_time_along_quadratic_straight_line(
           slice.trajectory(), location->block<2, 1>(0, 0));
 
-        new_cumulative_delay = hooks.node->rmf_now() - expected_time;
+        // The slices are taken from the published itinerary, which already
+        // has the current cumulative delay applied, so expected_time is late
+        // by that much: add it back to get the delay from the plan's own
+        // times. (Without this a robot stopped between checkpoints was shown
+        // alternately where it is and as far behind as its delay.)
+        const auto applied_delay = state.itinerary->cumulative_delay(
+          state.itinerary->current_plan_id()).value_or(
+          rmf_traffic::Duration(0));
+
+        new_cumulative_delay =
+          hooks.node->rmf_now() - expected_time + applied_delay;
         break;
       }
       catch (const std::exception& e)
