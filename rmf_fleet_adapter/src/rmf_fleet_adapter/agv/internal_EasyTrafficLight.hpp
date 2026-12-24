@@ -192,6 +192,8 @@ public:
     // Schedule dependencies on these participants are dropped from plans:
     // the blockade already takes turns with them (see receive_plan).
     std::shared_ptr<const BlockadeMembers> blockade_members;
+    // Renews the idle hold (see refresh_idle_hold)
+    rclcpp::TimerBase::SharedPtr idle_hold_timer = nullptr;
   };
 
   struct Shared : public std::enable_shared_from_this<Shared>
@@ -274,6 +276,9 @@ public:
 
     // Keep an idle robot on the schedule where it stands.
     void update_idle_hold(const std::string& map, Eigen::Vector3d position);
+
+    // Renew the hold of an idle robot from its last reported location.
+    void refresh_idle_hold();
 
     // Negotiate for an idle robot: it stays where it is.
     void respond_stationary(

@@ -21,6 +21,7 @@
 #include "internal_EasyTrafficLight.hpp"
 
 #include <rmf_utils/Modular.hpp>
+#include <rmf_utils/math.hpp>
 
 namespace rmf_fleet_adapter {
 namespace agv {
@@ -30,12 +31,13 @@ namespace {
 // An idle robot has no plan, so the schedule would not show where it is, and
 // other fleets would plan through it. It is shown standing where it is for
 // IdleHold ahead, renewed every IdleHoldRefresh and published again every
-// IdleHoldRepublish, or when it has moved more than IdleHoldTolerance (see
-// update_idle_hold).
+// IdleHoldRepublish, or when it has moved more than IdleHoldTolerance or turned
+// more than IdleHoldAngleTolerance (see update_idle_hold).
 const rmf_traffic::Duration IdleHold = std::chrono::minutes(2);
 const rmf_traffic::Duration IdleHoldRefresh = std::chrono::seconds(5);
 const rmf_traffic::Duration IdleHoldRepublish = std::chrono::minutes(30);
 const double IdleHoldTolerance = 0.1;
+const double IdleHoldAngleTolerance = 5.0 * M_PI / 180.0;
 
 //==============================================================================
 rmf_traffic::Route stationary_route(
@@ -1109,8 +1111,8 @@ void EasyTrafficLight::Implementation::Shared::update_idle_hold(
   // An idle robot has no plan, so it is shown standing where it is for
   // IdleHold ahead. The delay is renewed every IdleHoldRefresh while it stays
   // there, so that stays ahead of now, and the hold is published again every
-  // IdleHoldRepublish. If it moves, the hold is published again where it is,
-  // at most every IdleHoldRefresh.
+  // IdleHoldRepublish. If it moves or turns, the hold is published again where
+  // it is, at most every IdleHoldRefresh.
   if (map.empty())
     return;
 
@@ -1121,7 +1123,9 @@ void EasyTrafficLight::Implementation::Shared::update_idle_hold(
 
   if (current && hold->map == map
     && (position.block<2, 1>(0, 0) - hold->position.block<2, 1>(0, 0)).norm()
-    <= IdleHoldTolerance)
+    <= IdleHoldTolerance
+    && std::abs(rmf_utils::wrap_to_pi(position[2] - hold->position[2]))
+    <= IdleHoldAngleTolerance)
   {
     if (now - hold->refreshed < IdleHoldRefresh)
       return;
@@ -1145,6 +1149,18 @@ void EasyTrafficLight::Implementation::Shared::update_idle_hold(
     return;
 
   hold = State::IdleHold{map, position, plan_id, now, now};
+}
+
+//==============================================================================
+void EasyTrafficLight::Implementation::Shared::refresh_idle_hold()
+{
+  const auto l = lock();
+
+  // Both are reset when the robot gets a path (see State::clear)
+  if (!state.idle_hold.has_value() || !state.idle_location.has_value())
+    return;
+
+  update_idle_hold(state.idle_location->map, state.idle_location->position);
 }
 
 //==============================================================================
@@ -1539,6 +1555,25 @@ EasyTrafficLightPtr EasyTrafficLight::Implementation::make(
       nullptr,
       std::move(schedule_mutex_),
       std::move(blockade_members_)
+    });
+
+  // The integrator may report an idle location only once, so the idle hold is
+  // renewed here rather than relying on more reports.
+  handle->_pimpl->shared->hooks.idle_hold_timer =
+    handle->_pimpl->shared->hooks.node->try_create_wall_timer(
+    IdleHoldRefresh,
+    [w = handle->_pimpl->shared->weak_from_this()]()
+    {
+      const auto self = w.lock();
+      if (!self)
+        return;
+
+      self->hooks.worker.schedule(
+        [w](const auto&)
+        {
+          if (const auto self = w.lock())
+            self->refresh_idle_hold();
+        });
     });
 
   handle->_pimpl->shared->hooks.fleet_update_timer =
