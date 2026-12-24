@@ -47,6 +47,15 @@ rmf_traffic::schedule::Itinerary project_itinerary(
 
     last_plan = *std::move(result);
     const auto& new_itinerary = last_plan.get_itinerary();
+    // A plan that starts where it ends has no itinerary, e.g. one to a
+    // waypoint the robot is already at, or a destination it is planned to
+    // reach anyway.
+    if (new_itinerary.empty())
+      continue;
+
+    if (itinerary.empty())
+      break;
+
     if (new_itinerary.front().map() == itinerary.back().map())
     {
       // We only look at the first route because we're not going to include
