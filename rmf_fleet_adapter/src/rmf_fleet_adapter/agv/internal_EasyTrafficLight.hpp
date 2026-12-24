@@ -166,6 +166,17 @@ public:
     };
     std::optional<IdleHold> idle_hold;
 
+    // Where a robot with a path was last seen to stop, and since when. held is
+    // true if it needs no (new) stop hold there (see update_stop_hold).
+    struct Stop
+    {
+      std::string map;
+      std::optional<Eigen::Vector3d> position;
+      rmf_traffic::Time since;
+      bool held = false;
+    };
+    Stop stop;
+
     void clear();
     rmf_traffic::schedule::Itinerary current_itinerary_slice() const;
     std::optional<Location> location() const;
@@ -230,7 +241,8 @@ public:
     std::optional<rmf_traffic::schedule::ItineraryVersion> receive_plan(
       std::size_t request_path_version,
       rmf_traffic::PlanId plan_id,
-      const rmf_traffic::agv::Plan& plan);
+      const rmf_traffic::agv::Plan& plan,
+      bool from_negotiation = false);
 
     rmf_traffic::agv::Plan::Start current_location() const;
 
@@ -279,6 +291,16 @@ public:
 
     // Renew the hold of an idle robot from its last reported location.
     void refresh_idle_hold();
+
+    // Show a robot that waits at the end of its path standing there. Returns
+    // false if it is not at the end, or cannot be shown there yet.
+    bool update_final_hold(std::size_t checkpoint);
+
+    // Show a robot that stopped along its path standing where it is: at the
+    // checkpoint if there is no location.
+    void update_stop_hold(
+      std::size_t checkpoint,
+      std::optional<Eigen::Vector3d> location);
 
     // Negotiate for an idle robot: it stays where it is.
     void respond_stationary(

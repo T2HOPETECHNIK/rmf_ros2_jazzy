@@ -39,6 +39,14 @@ const rmf_traffic::Duration IdleHoldRepublish = std::chrono::minutes(30);
 const double IdleHoldTolerance = 0.1;
 const double IdleHoldAngleTolerance = 5.0 * M_PI / 180.0;
 
+// While a robot with a path stands still, the delay updates keep its plan at
+// "now", so the schedule would show it leaving at every moment. Once it has not
+// moved more than StopTolerance for StopDetectTime, it is also shown standing
+// where it is for StopHold ahead (see update_stop_hold).
+const rmf_traffic::Duration StopDetectTime = std::chrono::seconds(3);
+const rmf_traffic::Duration StopHold = std::chrono::seconds(15);
+const double StopTolerance = 0.1;
+
 //==============================================================================
 rmf_traffic::Route stationary_route(
   const std::string& map,
@@ -197,6 +205,7 @@ void EasyTrafficLight::Implementation::State::clear()
   find_path_service = nullptr;
   find_path_subscription.unsubscribe();
   idle_hold.reset();
+  stop = Stop{};
 }
 
 //==============================================================================
@@ -516,7 +525,8 @@ std::optional<rmf_traffic::schedule::ItineraryVersion>
 EasyTrafficLight::Implementation::Shared::receive_plan(
   const std::size_t request_path_version,
   const rmf_traffic::PlanId plan_id,
-  const rmf_traffic::agv::Plan& plan)
+  const rmf_traffic::agv::Plan& plan,
+  const bool from_negotiation)
 {
   const auto l = lock();
 
@@ -608,6 +618,13 @@ EasyTrafficLight::Implementation::Shared::receive_plan(
   }
 
   state.idle_hold.reset();
+  // A plan agreed in a negotiation must stay as it was proposed, or it would
+  // conflict with the others again, so a robot that is already standing gets no
+  // new stop hold for it until it has moved.
+  if (from_negotiation)
+    state.stop.held = state.stop.position.has_value();
+  else
+    state.stop.held = false;
   state.itinerary->set(plan_id, plan.get_itinerary());
   return state.itinerary->version();
 }
@@ -934,6 +951,7 @@ auto EasyTrafficLight::Implementation::Shared::moving_from(
     return MovingInstruction::PauseImmediately;
 
   update_delay(checkpoint, location);
+  update_stop_hold(checkpoint, location);
 
   if (!finish_immediate_stop())
     return MovingInstruction::PauseImmediately;
@@ -1061,7 +1079,11 @@ auto EasyTrafficLight::Implementation::Shared::waiting_at(
     return WaitingInstruction::Wait;
   }
 
-  update_delay(checkpoint, std::nullopt);
+  if (!update_final_hold(checkpoint))
+  {
+    update_delay(checkpoint, std::nullopt);
+    update_stop_hold(checkpoint, std::nullopt);
+  }
 
   if (!finish_immediate_stop())
   {
@@ -1093,6 +1115,7 @@ auto EasyTrafficLight::Implementation::Shared::waiting_after(
     return WaitingInstruction::Wait;
 
   update_delay(checkpoint, location);
+  update_stop_hold(checkpoint, location);
 
   if (!finish_immediate_stop())
     return WaitingInstruction::Wait;
@@ -1156,11 +1179,101 @@ void EasyTrafficLight::Implementation::Shared::refresh_idle_hold()
 {
   const auto l = lock();
 
-  // Both are reset when the robot gets a path (see State::clear)
-  if (!state.idle_hold.has_value() || !state.idle_location.has_value())
+  // Reset when the robot gets a path (see State::clear)
+  if (!state.idle_hold.has_value())
     return;
 
-  update_idle_hold(state.idle_location->map, state.idle_location->position);
+  // There is no idle location for a robot at the end of its path (see
+  // update_final_hold): it stays where its hold is.
+  const auto location = state.idle_location.value_or(
+    Location{state.idle_hold->map, state.idle_hold->position});
+  update_idle_hold(location.map, location.position);
+}
+
+//==============================================================================
+bool EasyTrafficLight::Implementation::Shared::update_final_hold(
+  const std::size_t checkpoint)
+{
+  // At the end of its path the robot has no plan left, and it stays there until
+  // its integrator gives it a new path, so it is shown like an idle robot.
+  if (checkpoint + 1 < state.checkpoints.size())
+    return false;
+
+  // Publishing a new plan ID would drop a proposal, a path search or a
+  // negotiation answer that is still pending, so wait until there is none.
+  if (!state.idle_hold.has_value()
+    && (state.proposal.has_value() || state.find_path_service
+    || !negotiate_services.empty()))
+    return false;
+
+  const auto& end = state.checkpoints.back();
+  const auto& waypoints = state.current_plan->plan.get_waypoints();
+  const double yaw = waypoints.empty() ? 0.0 : waypoints.back().position()[2];
+  update_idle_hold(
+    end.map_name, Eigen::Vector3d(end.position[0], end.position[1], yaw));
+  return state.idle_hold.has_value();
+}
+
+//==============================================================================
+void EasyTrafficLight::Implementation::Shared::update_stop_hold(
+  const std::size_t checkpoint,
+  std::optional<Eigen::Vector3d> location)
+{
+  if (checkpoint >= state.checkpoints.size())
+    return;
+
+  const auto now = hooks.node->rmf_now();
+  auto& stop = state.stop;
+  const auto& map = state.checkpoints[checkpoint].map_name;
+  if (!location.has_value())
+  {
+    const auto& p = state.checkpoints[checkpoint].position;
+    location = Eigen::Vector3d(p[0], p[1], 0.0);
+  }
+
+  if (!stop.position.has_value() || stop.map != map
+    || (*location - *stop.position).block<2, 1>(0, 0).norm() > StopTolerance)
+  {
+    stop = State::Stop{map, *location, now, false};
+    return;
+  }
+
+  if (stop.held || now - stop.since < StopDetectTime)
+    return;
+
+  // Publishing a new plan ID would drop a proposal, a path search or a
+  // negotiation answer that is still pending, so wait until there is none.
+  if (state.proposal.has_value() || state.find_path_service
+    || !negotiate_services.empty())
+    return;
+
+  // Some other itinerary (e.g. an immediate stop) is in place of the plan.
+  if (state.itinerary->current_plan_id() != state.current_plan->id)
+    return;
+
+  // Publish the plan again with one more route, which has the robot standing
+  // where it is. It is in the plan's own times, so the delay updates keep it
+  // StopHold ahead of now while the robot stays there.
+  const auto delay = state.itinerary->cumulative_delay(
+    state.current_plan->id).value_or(rmf_traffic::Duration(0));
+  auto itinerary = state.current_plan->plan.get_itinerary();
+  itinerary.push_back(
+    stationary_route(map, *location, now - delay, now - delay + StopHold));
+
+  const auto plan_id = state.itinerary->assign_plan_id();
+  if (!state.itinerary->set(plan_id, std::move(itinerary)))
+    return;
+
+  state.itinerary->cumulative_delay(plan_id, delay);
+  stop.held = true;
+
+  // Same routes and checkpoints as before, under the new plan ID.
+  state.current_plan->id = plan_id;
+  for (std::size_t c = 0; c <= checkpoint; ++c)
+  {
+    for (const auto& arr : state.current_plan->arrivals[c])
+      state.itinerary->reached(plan_id, arr.route_id, arr.checkpoint_id);
+  }
 }
 
 //==============================================================================
@@ -1322,19 +1435,17 @@ void EasyTrafficLight::Implementation::Shared::respond(
   const rmf_traffic::schedule::Negotiator::ResponderPtr& responder)
 {
   const auto l = lock();
-  if (state.last_reached >= state.checkpoints.size())
+  if (state.idle_hold.has_value()
+    && state.itinerary->current_plan_id() == state.idle_hold->plan)
   {
-    // The robot is idle: it has no path.
-    if (state.idle_hold.has_value()
-      && state.itinerary->current_plan_id() == state.idle_hold->plan)
-    {
-      const auto& hold = *state.idle_hold;
-      return respond_stationary(
-        viewer, responder, hold.map, hold.position, hold.plan);
-    }
-
-    return responder->forfeit({});
+    // The robot is idle, or at the end of its path.
+    const auto& hold = *state.idle_hold;
+    return respond_stationary(
+      viewer, responder, hold.map, hold.position, hold.plan);
   }
+
+  if (state.last_reached >= state.checkpoints.size())
+    return responder->forfeit({});
 
   if (!state.last_known_location.has_value())
   {
@@ -1368,7 +1479,8 @@ void EasyTrafficLight::Implementation::Shared::respond(
         std::optional<rmf_traffic::schedule::ItineraryVersion> version;
         {
           const auto l = self->lock();
-          version = self->receive_plan(request_path_version, plan_id, plan);
+          version = self->receive_plan(
+            request_path_version, plan_id, plan, true);
         }
         self->flush_pause();
         return version;
