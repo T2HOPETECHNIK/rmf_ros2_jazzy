@@ -154,6 +154,18 @@ public:
     std::shared_ptr<services::FindPath> find_path_service;
     rxcpp::subscription find_path_subscription;
 
+    // The itinerary that keeps an idle robot on the schedule where it stands
+    // (see update_idle_hold).
+    struct IdleHold
+    {
+      std::string map;
+      Eigen::Vector3d position;
+      rmf_traffic::PlanId plan;
+      rmf_traffic::Time start;
+      rmf_traffic::Time refreshed;
+    };
+    std::optional<IdleHold> idle_hold;
+
     void clear();
     rmf_traffic::schedule::Itinerary current_itinerary_slice() const;
     std::optional<Location> location() const;
@@ -180,6 +192,8 @@ public:
     // Schedule dependencies on these participants are dropped from plans:
     // the blockade already takes turns with them (see receive_plan).
     std::shared_ptr<const BlockadeMembers> blockade_members;
+    // Renews the idle hold (see refresh_idle_hold)
+    rclcpp::TimerBase::SharedPtr idle_hold_timer = nullptr;
   };
 
   struct Shared : public std::enable_shared_from_this<Shared>
@@ -259,6 +273,20 @@ public:
     WaitingInstruction waiting_after(
       std::size_t checkpoint,
       Eigen::Vector3d location);
+
+    // Keep an idle robot on the schedule where it stands.
+    void update_idle_hold(const std::string& map, Eigen::Vector3d position);
+
+    // Renew the hold of an idle robot from its last reported location.
+    void refresh_idle_hold();
+
+    // Negotiate for an idle robot: it stays where it is.
+    void respond_stationary(
+      const rmf_traffic::schedule::Negotiator::TableViewerPtr& table_viewer,
+      const rmf_traffic::schedule::Negotiator::ResponderPtr& responder,
+      const std::string& map,
+      const Eigen::Vector3d& position,
+      rmf_traffic::PlanId plan_id);
 
     void update_idle_location(
       std::string map_name,
