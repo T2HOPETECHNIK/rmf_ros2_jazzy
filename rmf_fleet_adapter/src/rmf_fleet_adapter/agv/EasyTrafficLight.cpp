@@ -25,6 +25,32 @@
 namespace rmf_fleet_adapter {
 namespace agv {
 
+namespace {
+//==============================================================================
+// An idle robot has no plan, so the schedule would not show where it is, and
+// other fleets would plan through it. It is shown standing where it is for
+// IdleHold ahead, renewed every IdleHoldRefresh and published again every
+// IdleHoldRepublish, or when it has moved more than IdleHoldTolerance (see
+// update_idle_hold).
+const rmf_traffic::Duration IdleHold = std::chrono::minutes(2);
+const rmf_traffic::Duration IdleHoldRefresh = std::chrono::seconds(5);
+const rmf_traffic::Duration IdleHoldRepublish = std::chrono::minutes(30);
+const double IdleHoldTolerance = 0.1;
+
+//==============================================================================
+rmf_traffic::Route stationary_route(
+  const std::string& map,
+  const Eigen::Vector3d& position,
+  const rmf_traffic::Time start,
+  const rmf_traffic::Time finish)
+{
+  rmf_traffic::Route route(map, rmf_traffic::Trajectory());
+  route.trajectory().insert(start, position, Eigen::Vector3d::Zero());
+  route.trajectory().insert(finish, position, Eigen::Vector3d::Zero());
+  return route;
+}
+} // anonymous namespace
+
 //==============================================================================
 std::shared_ptr<BlockadeMembers> BlockadeMembers::make(rclcpp::Node& node)
 {
@@ -168,6 +194,7 @@ void EasyTrafficLight::Implementation::State::clear()
   blockade->cancel();
   find_path_service = nullptr;
   find_path_subscription.unsubscribe();
+  idle_hold.reset();
 }
 
 //==============================================================================
@@ -578,6 +605,7 @@ EasyTrafficLight::Implementation::Shared::receive_plan(
     pending_pause = true;
   }
 
+  state.idle_hold.reset();
   state.itinerary->set(plan_id, plan.get_itinerary());
   return state.itinerary->version();
 }
@@ -1074,6 +1102,109 @@ auto EasyTrafficLight::Implementation::Shared::waiting_after(
 }
 
 //==============================================================================
+void EasyTrafficLight::Implementation::Shared::update_idle_hold(
+  const std::string& map,
+  const Eigen::Vector3d position)
+{
+  // An idle robot has no plan, so it is shown standing where it is for
+  // IdleHold ahead. The delay is renewed every IdleHoldRefresh while it stays
+  // there, so that stays ahead of now, and the hold is published again every
+  // IdleHoldRepublish. If it moves, the hold is published again where it is,
+  // at most every IdleHoldRefresh.
+  if (map.empty())
+    return;
+
+  const auto now = hooks.node->rmf_now();
+  auto& hold = state.idle_hold;
+  const bool current = hold.has_value()
+    && state.itinerary->current_plan_id() == hold->plan;
+
+  if (current && hold->map == map
+    && (position.block<2, 1>(0, 0) - hold->position.block<2, 1>(0, 0)).norm()
+    <= IdleHoldTolerance)
+  {
+    if (now - hold->refreshed < IdleHoldRefresh)
+      return;
+
+    // The schedule warns about a cumulative delay over an hour, so after
+    // IdleHoldRepublish the hold is published again instead.
+    if (now - hold->start < IdleHoldRepublish)
+    {
+      state.itinerary->cumulative_delay(hold->plan, now - hold->start);
+      hold->refreshed = now;
+      return;
+    }
+  }
+
+  if (current && hold->map == map && now - hold->refreshed < IdleHoldRefresh)
+    return;
+
+  const auto plan_id = state.itinerary->assign_plan_id();
+  if (!state.itinerary->set(
+      plan_id, {stationary_route(map, position, now, now + IdleHold)}))
+    return;
+
+  hold = State::IdleHold{map, position, plan_id, now, now};
+}
+
+//==============================================================================
+void EasyTrafficLight::Implementation::Shared::respond_stationary(
+  const rmf_traffic::schedule::Negotiator::TableViewerPtr& viewer,
+  const rmf_traffic::schedule::Negotiator::ResponderPtr& responder,
+  const std::string& map,
+  const Eigen::Vector3d& position,
+  const rmf_traffic::PlanId plan_id)
+{
+  // An idle traffic light robot cannot move out of the way: it only moves on a
+  // path from its integrator. So it proposes to stay where it is, and rejects
+  // any table where nobody can make room for that, so that the others plan
+  // around it.
+  const auto now = hooks.node->rmf_now();
+  auto finish = now + IdleHold;
+  const auto latest = viewer->latest_base_proposal_time();
+  if (latest.has_value() && finish < *latest)
+    finish = *latest;
+
+  std::vector<rmf_traffic::Route> routes =
+    {stationary_route(map, position, now, finish)};
+  const auto validators =
+    rmf_traffic::agv::NegotiatingRouteValidator::Generator(viewer).all();
+
+  bool accommodated = validators.empty();
+  for (const auto& v : validators)
+  {
+    bool valid = true;
+    for (const auto& r : routes)
+    {
+      if (v->find_conflict(r).has_value())
+      {
+        valid = false;
+        break;
+      }
+    }
+
+    if (valid)
+    {
+      accommodated = true;
+      break;
+    }
+  }
+
+  if (!accommodated)
+    return responder->reject({routes});
+
+  // Nothing to change on approval: the idle hold already shows the robot
+  // standing there. No update follows, and the approval says so (nullopt): an
+  // itinerary version here would have the schedule wait for an update that is
+  // not coming, and hold back every conflict with this robot meanwhile.
+  responder->submit(plan_id, std::move(routes), []()
+    -> std::optional<rmf_traffic::schedule::ItineraryVersion>
+    {
+      return std::nullopt;
+    });
+}
+
+//==============================================================================
 void EasyTrafficLight::Implementation::Shared::update_idle_location(
   std::string map_name,
   Eigen::Vector3d position)
@@ -1083,6 +1214,7 @@ void EasyTrafficLight::Implementation::Shared::update_idle_location(
   if (!state.checkpoints.empty())
     state.clear();
 
+  update_idle_hold(map_name, position);
   state.idle_location = Location{std::move(map_name), position};
 }
 
@@ -1176,7 +1308,15 @@ void EasyTrafficLight::Implementation::Shared::respond(
   const auto l = lock();
   if (state.last_reached >= state.checkpoints.size())
   {
-    // We have reached the end of the path, so there is no need to negotiate.
+    // The robot is idle: it has no path.
+    if (state.idle_hold.has_value()
+      && state.itinerary->current_plan_id() == state.idle_hold->plan)
+    {
+      const auto& hold = *state.idle_hold;
+      return respond_stationary(
+        viewer, responder, hold.map, hold.position, hold.plan);
+    }
+
     return responder->forfeit({});
   }
 
