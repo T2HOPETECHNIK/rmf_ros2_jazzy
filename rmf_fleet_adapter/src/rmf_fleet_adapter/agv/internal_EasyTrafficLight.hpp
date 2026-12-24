@@ -176,6 +176,8 @@ public:
       bool held = false;
     };
     Stop stop;
+    // The plan that was published with a stop hold
+    std::optional<rmf_traffic::PlanId> stop_hold_plan;
 
     void clear();
     rmf_traffic::schedule::Itinerary current_itinerary_slice() const;
@@ -296,8 +298,8 @@ public:
     // false if it is not at the end, or cannot be shown there yet.
     bool update_final_hold(std::size_t checkpoint);
 
-    // Show a robot that stopped along its path standing where it is: at the
-    // checkpoint if there is no location.
+    // Show a robot that stopped along its path standing where it is (at the
+    // checkpoint if there is no location) until it moves on.
     void update_stop_hold(
       std::size_t checkpoint,
       std::optional<Eigen::Vector3d> location);

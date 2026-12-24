@@ -206,6 +206,7 @@ void EasyTrafficLight::Implementation::State::clear()
   find_path_subscription.unsubscribe();
   idle_hold.reset();
   stop = Stop{};
+  stop_hold_plan.reset();
 }
 
 //==============================================================================
@@ -1235,10 +1236,13 @@ void EasyTrafficLight::Implementation::Shared::update_stop_hold(
     || (*location - *stop.position).block<2, 1>(0, 0).norm() > StopTolerance)
   {
     stop = State::Stop{map, *location, now, false};
-    return;
   }
 
-  if (stop.held || now - stop.since < StopDetectTime)
+  // Once the robot has moved on, the hold where it stood has to go.
+  const bool stopped = now - stop.since >= StopDetectTime;
+  const bool outdated_hold =
+    state.stop_hold_plan == state.itinerary->current_plan_id();
+  if (stop.held || (!stopped && !outdated_hold))
     return;
 
   // Publishing a new plan ID would drop a proposal, a path search or a
@@ -1251,21 +1255,28 @@ void EasyTrafficLight::Implementation::Shared::update_stop_hold(
   if (state.itinerary->current_plan_id() != state.current_plan->id)
     return;
 
-  // Publish the plan again with one more route, which has the robot standing
-  // where it is. It is in the plan's own times, so the delay updates keep it
-  // StopHold ahead of now while the robot stays there.
+  // Publish the plan again. If the robot has stopped, add one more route, which
+  // has it standing where it is. That route is in the plan's own times, so the
+  // delay updates keep it StopHold ahead of now while the robot stays there.
   const auto delay = state.itinerary->cumulative_delay(
     state.current_plan->id).value_or(rmf_traffic::Duration(0));
   auto itinerary = state.current_plan->plan.get_itinerary();
-  itinerary.push_back(
-    stationary_route(map, *location, now - delay, now - delay + StopHold));
+  if (stopped)
+  {
+    itinerary.push_back(
+      stationary_route(map, *location, now - delay, now - delay + StopHold));
+  }
 
   const auto plan_id = state.itinerary->assign_plan_id();
   if (!state.itinerary->set(plan_id, std::move(itinerary)))
     return;
 
   state.itinerary->cumulative_delay(plan_id, delay);
-  stop.held = true;
+  stop.held = stopped;
+  if (stopped)
+    state.stop_hold_plan = plan_id;
+  else
+    state.stop_hold_plan.reset();
 
   // Same routes and checkpoints as before, under the new plan ID.
   state.current_plan->id = plan_id;
