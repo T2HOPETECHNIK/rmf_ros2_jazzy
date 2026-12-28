@@ -68,7 +68,9 @@ rmf_traffic::Trajectory remaining_trajectory(
 // itinerary in view. That does not hold for every new plan: a traffic light
 // robot publishes the plan it already had again to show that it has stopped, or
 // that it has moved on. So check what is left of this robot's itinerary against
-// the current itineraries of the participants that replaced their plans.
+// the current itineraries of the participants that replaced their plans. A route
+// that depends on this robot's route yields to it, so an overlap with it is not
+// a conflict (the schedule node uses the same rule).
 // Returns the first participant that is still in the way.
 std::optional<rmf_traffic::ParticipantId> find_conflict_with_replaced(
   const agv::RobotContext& context,
@@ -98,8 +100,12 @@ std::optional<rmf_traffic::ParticipantId> find_conflict_with_replaced(
   }
 
   const auto now = context.now();
-  for (const auto& route : context.itinerary().itinerary())
+  const auto self = context.itinerary().id();
+  const auto plan_id = context.itinerary().current_plan_id();
+  const auto& itinerary = context.itinerary().itinerary();
+  for (std::size_t route_id = 0; route_id < itinerary.size(); ++route_id)
   {
+    const auto& route = itinerary[route_id];
     const auto ahead = remaining_trajectory(route.trajectory(), now);
     if (ahead.size() < 2)
       continue;
@@ -110,6 +116,9 @@ std::optional<rmf_traffic::ParticipantId> find_conflict_with_replaced(
       {
         if (!other_route || other_route->map() != route.map()
           || other_route->trajectory().size() < 2)
+          continue;
+
+        if (other_route->check_dependencies(self, plan_id, route_id))
           continue;
 
         if (rmf_traffic::DetectConflict::between(

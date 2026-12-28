@@ -95,11 +95,12 @@ TEST_CASE_METHOD(MockAdapterFixture,
       });
     }));
 
+  rmf_traffic::PlanId plan_id = 0;
   auto event = robot.schedule_and_wait<std::shared_ptr<WaitForTraffic::Active>>(
     [&]()
     {
       const auto now = context->now();
-      const auto plan_id = context->itinerary().assign_plan_id();
+      plan_id = context->itinerary().assign_plan_id();
       context->itinerary().set(
         plan_id,
         {make_route({0.0, -10.0, 0.0}, {0.0, 0.0, 0.0}, now, 60s)});
@@ -124,6 +125,35 @@ TEST_CASE_METHOD(MockAdapterFixture,
   SECTION("The new plan is still in the way")
   {
     publish_other(in_the_way);
+    CHECK(wait_for([&]() { return replans->load() > 0; }));
+    CHECK(finished->load() == 0);
+  }
+
+  // Publish a plan that is in the way, but waits for the given plan of the
+  // waiting robot to finish.
+  const auto publish_yielding = [&](const rmf_traffic::PlanId on_plan)
+    {
+      other.schedule_and_wait<bool>([&]()
+        {
+          auto& itinerary = other.context->itinerary();
+          auto route = make_route(
+            in_the_way, in_the_way, other.context->now(), 120s);
+          route.add_dependency(
+            0, rmf_traffic::Dependency{context->itinerary().id(), on_plan, 0, 1});
+          return itinerary.set(itinerary.assign_plan_id(), {std::move(route)});
+        });
+    };
+
+  SECTION("The new plan is in the way but yields to the waiting robot")
+  {
+    publish_yielding(plan_id);
+    CHECK(wait_for([&]() { return finished->load() > 0; }));
+    CHECK(replans->load() == 0);
+  }
+
+  SECTION("The new plan yields to an older plan of the waiting robot")
+  {
+    publish_yielding(plan_id - 1);
     CHECK(wait_for([&]() { return replans->load() > 0; }));
     CHECK(finished->load() == 0);
   }
