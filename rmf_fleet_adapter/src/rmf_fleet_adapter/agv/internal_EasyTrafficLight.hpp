@@ -50,6 +50,15 @@ namespace rmf_fleet_adapter {
 namespace agv {
 
 //==============================================================================
+/// The heading that a traffic light robot arrives at a checkpoint with,
+/// according to its plan, whose graph indices are the checkpoints. The planner
+/// leaves out checkpoints that are passed in a straight line, and those have the
+/// heading of the next one that is in the plan.
+double planned_heading(
+  const rmf_traffic::agv::Plan& plan,
+  std::size_t checkpoint);
+
+//==============================================================================
 /// The schedule participants that are currently blockade participants
 /// (traffic light robots of any fleet), as listed by the blockade moderator's
 /// heartbeat. Robots of full control fleets never appear here.

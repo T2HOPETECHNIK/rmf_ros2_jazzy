@@ -62,6 +62,21 @@ rmf_traffic::Route stationary_route(
 } // anonymous namespace
 
 //==============================================================================
+double planned_heading(
+  const rmf_traffic::agv::Plan& plan,
+  const std::size_t checkpoint)
+{
+  const auto& waypoints = plan.get_waypoints();
+  for (const auto& wp : waypoints)
+  {
+    if (wp.graph_index().has_value() && *wp.graph_index() >= checkpoint)
+      return wp.position()[2];
+  }
+
+  return waypoints.empty() ? 0.0 : waypoints.back().position()[2];
+}
+
+//==============================================================================
 std::shared_ptr<BlockadeMembers> BlockadeMembers::make(rclcpp::Node& node)
 {
   auto members = std::make_shared<BlockadeMembers>();
@@ -1229,7 +1244,8 @@ void EasyTrafficLight::Implementation::Shared::update_stop_hold(
   if (!location.has_value())
   {
     const auto& p = state.checkpoints[checkpoint].position;
-    location = Eigen::Vector3d(p[0], p[1], 0.0);
+    location = Eigen::Vector3d(
+      p[0], p[1], planned_heading(state.current_plan->plan, checkpoint));
   }
 
   if (!stop.position.has_value() || stop.map != map
