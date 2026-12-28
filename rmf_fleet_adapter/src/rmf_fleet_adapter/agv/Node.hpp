@@ -44,6 +44,9 @@
 
 #include <rmf_traffic/Time.hpp>
 
+#include <memory>
+#include <mutex>
+
 namespace rmf_fleet_adapter {
 namespace agv {
 
@@ -60,6 +63,11 @@ public:
   std::function<rmf_traffic::Time()> clock() const;
 
   rmf_traffic::Time rmf_now() const;
+
+  /// Held while the schedule mirror is updated, which happens on another thread
+  /// than the worker. Lock it to read the mirror, including to take a snapshot
+  /// of it.
+  const std::shared_ptr<std::mutex>& schedule_mutex() const;
 
   using DoorState = rmf_door_msgs::msg::DoorState;
   using DoorStateObs = rxcpp::observable<DoorState::SharedPtr>;
@@ -181,6 +189,7 @@ private:
     const std::string& node_name,
     const rclcpp::NodeOptions& options);
 
+  std::shared_ptr<std::mutex> _schedule_mutex = std::make_shared<std::mutex>();
   Bridge<DoorState> _door_state_obs;
   Bridge<DoorSupervisorState> _door_supervisor_obs;
   DoorRequestPub _door_request_pub;
