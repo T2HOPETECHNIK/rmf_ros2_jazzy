@@ -129,6 +129,7 @@ if (BUILD_TESTING)
     test_rmf_fleet_adapter
       test/main.cpp
       test/events/test_ExecutePlan.cpp
+      test/events/test_WaitForTraffic.cpp
       test/phases/MockAdapterFixture.cpp
       test/phases/test_DoorOpen.cpp
       test/phases/test_DoorClose.cpp

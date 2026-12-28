@@ -17,6 +17,9 @@
 
 #include "WaitForTraffic.hpp"
 
+#include <rmf_traffic/DetectConflict.hpp>
+#include <rmf_traffic/Motion.hpp>
+
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -33,6 +36,92 @@ std::mutex waiting_for_mutex;
 std::unordered_map<
   rmf_traffic::ParticipantId,
   std::unordered_set<rmf_traffic::ParticipantId>> waiting_for;
+
+//==============================================================================
+// The part of a trajectory from now on. Empty if there is none.
+rmf_traffic::Trajectory remaining_trajectory(
+  const rmf_traffic::Trajectory& trajectory,
+  const rmf_traffic::Time now)
+{
+  rmf_traffic::Trajectory ahead;
+  if (trajectory.size() < 2 || *trajectory.finish_time() <= now)
+    return ahead;
+
+  if (now <= *trajectory.start_time())
+    return trajectory;
+
+  const auto motion = rmf_traffic::Motion::compute_cubic_splines(trajectory);
+  ahead.insert(
+    now, motion->compute_position(now), motion->compute_velocity(now));
+  for (auto it = trajectory.lower_bound(now); it != trajectory.end(); ++it)
+  {
+    if (it->time() > now)
+      ahead.insert(*it);
+  }
+
+  return ahead;
+}
+
+//==============================================================================
+// A dependency is deprecated once the participant it is on publishes a newer
+// plan, on the assumption that the newer plan was made with this robot's
+// itinerary in view. That does not hold for every new plan: a traffic light
+// robot publishes the plan it already had again to show that it has stopped, or
+// that it has moved on. So check what is left of this robot's itinerary against
+// the current itineraries of the participants that replaced their plans.
+// Returns the first participant that is still in the way.
+std::optional<rmf_traffic::ParticipantId> find_conflict_with_replaced(
+  const agv::RobotContext& context,
+  const std::unordered_set<rmf_traffic::ParticipantId>& replaced)
+{
+  struct Other
+  {
+    rmf_traffic::ParticipantId id;
+    rmf_traffic::Profile profile;
+    rmf_traffic::schedule::ItineraryView itinerary;
+  };
+
+  std::vector<Other> others;
+  {
+    // The mirror is updated on another thread
+    const std::lock_guard<std::mutex> lock(*context.node()->schedule_mutex());
+    for (const auto id : replaced)
+    {
+      const auto participant = context.schedule()->get_participant(id);
+      auto itinerary = context.schedule()->get_itinerary(id);
+      if (participant && itinerary.has_value())
+      {
+        others.push_back(
+          Other{id, participant->profile(), std::move(*itinerary)});
+      }
+    }
+  }
+
+  const auto now = context.now();
+  for (const auto& route : context.itinerary().itinerary())
+  {
+    const auto ahead = remaining_trajectory(route.trajectory(), now);
+    if (ahead.size() < 2)
+      continue;
+
+    for (const auto& other : others)
+    {
+      for (const auto& other_route : other.itinerary)
+      {
+        if (!other_route || other_route->map() != route.map()
+          || other_route->trajectory().size() < 2)
+          continue;
+
+        if (rmf_traffic::DetectConflict::between(
+            *context.profile(), ahead, nullptr,
+            other.profile, other_route->trajectory(), nullptr).has_value())
+          return other.id;
+      }
+    }
+  }
+
+  return std::nullopt;
+}
 } // anonymous namespace
 
 //==============================================================================
@@ -289,6 +378,30 @@ void WaitForTraffic::Active::_consider_going()
 
   if (all_dependencies_reached)
   {
+    std::unordered_set<rmf_traffic::ParticipantId> replaced;
+    for (const auto& dep : _dependencies)
+    {
+      if (!dep.reached() && dep.deprecated())
+        replaced.insert(dep.dependency().on_participant);
+    }
+
+    if (!replaced.empty())
+    {
+      if (const auto other = find_conflict_with_replaced(*_context, replaced))
+      {
+        _state->update_log().info(
+          "Replanning because the traffic it was waiting for has a new plan "
+          "that is still in the way");
+        RCLCPP_INFO(
+          _context->node()->get_logger(),
+          "Replanning for [%s] because participant [%lu] replaced the plan it "
+          "was waiting for and is still in the way",
+          _context->requester_id().c_str(),
+          *other);
+        return _replan();
+      }
+    }
+
     _clear_waiting();
     _decision_made = std::chrono::steady_clock::now();
     _state->update_status(Status::Completed);

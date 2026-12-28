@@ -152,6 +152,12 @@ rmf_traffic::Time Node::rmf_now() const
 }
 
 //==============================================================================
+const std::shared_ptr<std::mutex>& Node::schedule_mutex() const
+{
+  return _schedule_mutex;
+}
+
+//==============================================================================
 auto Node::door_state() const -> const DoorStateObs&
 {
   return _door_state_obs->observe();

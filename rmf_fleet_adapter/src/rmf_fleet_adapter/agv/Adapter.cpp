@@ -136,7 +136,7 @@ public:
         get_parameter_or_default_time(*node, "discovery_timeout", 60.0);
     }
 
-    auto mirror_mutex = std::make_shared<std::mutex>();
+    auto mirror_mutex = node->schedule_mutex();
     auto mirror_future = rmf_traffic_ros2::schedule::make_mirror(
       node, rmf_traffic::schedule::query_all(),
       rmf_traffic_ros2::schedule::MirrorManager::Options(mirror_mutex.get()));
