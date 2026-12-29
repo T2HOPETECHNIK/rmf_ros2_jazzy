@@ -273,6 +273,11 @@ public:
       std::size_t checkpoint,
       std::optional<Eigen::Vector3d> location);
 
+    // Whether the robot has reached the last checkpoint of its path. It has
+    // nowhere left to go then, so a new plan would be empty, and an empty plan
+    // takes the robot off the schedule while it still stands there.
+    bool at_end_of_path() const;
+
     bool finish_immediate_stop();
 
     bool check_if_ready(std::size_t to_move_past_checkpoint);

@@ -913,9 +913,17 @@ bool EasyTrafficLight::Implementation::Shared::consider_proposal(
 }
 
 //==============================================================================
+bool EasyTrafficLight::Implementation::Shared::at_end_of_path() const
+{
+  return state.last_reached + 1 >= state.checkpoints.size();
+}
+
+//==============================================================================
 bool EasyTrafficLight::Implementation::Shared::finish_immediate_stop()
 {
-  if (state.current_plan->immediate_stop_dependencies.deprecated(
+  // Do not replan at the end of the path (see at_end_of_path)
+  if (!at_end_of_path()
+    && state.current_plan->immediate_stop_dependencies.deprecated(
       hooks.node->rmf_now()))
   {
     make_plan(path_version, state.last_known_location.value());
@@ -935,7 +943,8 @@ bool EasyTrafficLight::Implementation::Shared::check_if_ready(
   const auto& dependency =
     state.current_plan.value().dependencies[to_move_past_checkpoint];
 
-  if (dependency.deprecated(hooks.node->rmf_now()))
+  // Do not replan at the end of the path (see at_end_of_path)
+  if (!at_end_of_path() && dependency.deprecated(hooks.node->rmf_now()))
   {
     make_plan(path_version, state.last_known_location.value());
     return false;
