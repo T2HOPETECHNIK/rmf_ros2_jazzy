@@ -179,3 +179,107 @@ TEST_CASE_METHOD(MockAdapterFixture,
   // Release the event on the worker, where it runs
   robot.schedule_and_wait<bool>([&]() { event.reset(); return true; });
 }
+
+//==============================================================================
+TEST_CASE_METHOD(MockAdapterFixture,
+  "A robot is told to stop only if it has to wait for traffic",
+  "[wait_for_traffic]")
+{
+  const auto robot = add_robot("waiting_robot");
+  const auto other = add_robot("other_robot");
+  const auto context = robot.context;
+  const auto other_id = other.context->itinerary().id();
+  auto finished = std::make_shared<std::atomic<int>>(0);
+
+  const auto publish_other = [&]()
+    {
+      return other.schedule_and_wait<rmf_traffic::PlanId>([&]()
+        {
+          auto& itinerary = other.context->itinerary();
+          const auto plan = itinerary.assign_plan_id();
+          itinerary.set(
+            plan,
+            {make_route(
+              {5.0, 5.0, 0.0}, {5.0, 9.0, 0.0}, other.context->now(), 120s)});
+          return plan;
+        });
+    };
+
+  // Wait until the schedule seen by the waiting robot satisfies the predicate
+  const auto schedule_shows = [&](std::function<bool()> predicate)
+    {
+      return wait_for([&]() { return robot.schedule_and_wait(predicate); });
+    };
+
+  // Begin waiting and return how many times the robot was told to stop
+  std::shared_ptr<WaitForTraffic::Active> event;
+  const auto stops_when_waiting_for = [&](rmf_traffic::Dependencies deps)
+    {
+      return robot.schedule_and_wait<std::size_t>([&]()
+        {
+          const auto before = robot.command->stop_count();
+          event = WaitForTraffic::Active::make(
+            context,
+            context->itinerary().assign_plan_id(),
+            deps,
+            context->now() + 60s,
+            rmf_task::events::SimpleEventState::make(
+              0, "stop test", "", rmf_task::Event::Status::Standby,
+              {}, context->clock()),
+            []() {},
+            [finished]() { ++*finished; });
+          return robot.command->stop_count() - before;
+        });
+    };
+
+  const auto plan = publish_other();
+  const rmf_traffic::Dependency dependency{other_id, plan, 0, 1};
+  REQUIRE(schedule_shows([&]()
+    {
+      return context->schedule()->get_current_plan_id(other_id) == plan;
+    }));
+
+  SECTION("The other robot has not reached the checkpoint")
+  {
+    CHECK(stops_when_waiting_for({dependency}) == 1);
+    std::this_thread::sleep_for(1500ms);
+    CHECK(finished->load() == 0);
+  }
+
+  SECTION("There is nothing to wait for")
+  {
+    CHECK(stops_when_waiting_for({}) == 0);
+    CHECK(wait_for([&]() { return finished->load() > 0; }));
+  }
+
+  SECTION("The other robot has already reached the checkpoint")
+  {
+    other.schedule_and_wait<bool>([&]()
+      {
+        other.context->itinerary().reached(plan, 0, 1);
+        return true;
+      });
+    REQUIRE(schedule_shows([&]()
+      {
+        return context->schedule()->watch_dependency(
+          dependency, []() {}, []() {}).reached();
+      }));
+    CHECK(stops_when_waiting_for({dependency}) == 0);
+    CHECK(wait_for([&]() { return finished->load() > 0; }));
+  }
+
+  SECTION("The other robot has replaced the plan")
+  {
+    publish_other();
+    REQUIRE(schedule_shows([&]()
+      {
+        return context->schedule()->watch_dependency(
+          dependency, []() {}, []() {}).deprecated();
+      }));
+    CHECK(stops_when_waiting_for({dependency}) == 0);
+    CHECK(wait_for([&]() { return finished->load() > 0; }));
+  }
+
+  // Release the event on the worker, where it runs
+  robot.schedule_and_wait<bool>([&]() { event.reset(); return true; });
+}

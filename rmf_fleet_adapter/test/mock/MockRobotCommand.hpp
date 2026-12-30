@@ -153,7 +153,14 @@ public:
 
   void stop() final
   {
+    ++_stop_count;
     _timer.reset();
+  }
+
+  /// How many times the robot was told to stop
+  std::size_t stop_count() const
+  {
+    return _stop_count;
   }
 
   void dock(
@@ -186,6 +193,7 @@ public:
 private:
   bool _active = false;
   bool _pause = false;
+  std::size_t _stop_count = 0;
   std::shared_ptr<rmf_fleet_adapter::agv::Node> _node;
   rclcpp::TimerBase::SharedPtr _timer;
   std::size_t _current_waypoint_target = 0;
